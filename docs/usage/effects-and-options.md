@@ -90,12 +90,14 @@ decoded on the board too; without it the PNG decoder is not compiled (about 15 t
 a write of `$src` and `Images::preload()`). A project whose images are all assets can leave it out:
 `"slate-images": []`.
 
-`slate-controls` builds the [theme](./theme.md) and the [controls](./controls.md). With `false` they are not
-compiled, and their classes are absent: `Theme`, `Size`, `Variant`, `Shape`, `ChoiceStyle`, `Control`, `Button`,
-`Toggle`, `Slider`, `Choice`, `SettingRow`, `Dialog`, `ProgressRing`, `ProgressBar`, `Spinner`, `StepList`,
-`Slate::theme()`, `Slate::$theme`, `Slate::toast()` and `Scene::open()` do not exist. A project that draws only
-with the elements saves their code: about 54 KB of firmware on the esp32 SDK (see
-[Performance](./performance.md#controls)). The rest of Slate works the same.
+`slate-controls` builds the [theme](./theme.md), the [controls](./controls.md) and the
+[text field with its on-screen keyboard](./text-input.md). With `false` they are not compiled, and their classes
+are absent: `Theme`, `Size`, `Variant`, `Shape`, `ChoiceStyle`, `ScreenShape`, `Orientation`, `CardVariant`,
+`Control`, `Button`, `HoldButton`, `SlideButton`, `Toggle`, `Slider`, `Stepper`, `Choice`, `Card`, `SettingRow`,
+`Dialog`, `TextField`, `ProgressRing`, `ProgressBar`, `Spinner`, `StepList`, `Slate::theme()`, `Slate::$theme`,
+`Slate::toast()` and `Scene::open()` do not exist, and there is no keyboard. A project that draws only with the
+elements saves their code: about 104 KB of firmware on the esp32 SDK (see [Performance](./performance.md#controls)).
+The rest of Slate works the same.
 
 `slate-debug` builds the profiler: the frames per second on screen and a line of timings per second on the
 console (see [Debug](./debug.md)). Without it the profiler is not compiled.

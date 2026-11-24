@@ -264,6 +264,26 @@ that is drawn nowhere (`$e->scroll === $list` is false, and it is never an insta
 Without `$cache`, each frame in which the position changes composes the view again, and only the children that are
 in the view. A scroll that does not move costs nothing per frame, and a still screen gives no frame at all.
 
+**Smooth drags.** The touch driver reads the finger every 10 ms or so, and its points can reach the compositor late
+or a few at a time, while frames come at the panel's pace: drawn as they arrive, the content would move by uneven
+steps. Slate draws a drag where the finger was at the frame's time, a little in the past (as late as the points have
+been arriving, at most 40 ms), between the two points around that time: an even finger gives even steps, and the
+content reaches the finger's last point once it stops. A release with speed goes on from where the content is drawn;
+a release without (the finger had stopped, or the touch was lost) leaves the content where the finger was last.
+
+**Moves copied.** On a double-buffered panel whose driver can copy between its frames (ext-display 1.2, `carry`: the
+MIPI-DSI driver), a move of the content by whole pixels is not composed: the content is copied from where the frame
+shown has it, and only the strip the move uncovers is composed. Slate does it when the copy gives the same pixels:
+nothing else changes in the view in that frame, the scroll has no bars showing, no shadow and no blur, the scroll
+and every group around it are fully opaque (`$opacity` 1, no shadow or blur on the groups: through a translucent one
+what is under shows, so the moved content is composed), and what is
+under the view is one colour (the scene's background, or an opaque `RoundRect` with a solid colour that covers the
+view). Up to four elements drawn over the view, or under part of it, are composed around: their area is left out of
+the copy. Over a view that is not one colour underneath, only the content's opaque parts are copied (solid rows,
+opaque images, and a cached card that says so with `$opaque`, see [Elements](./elements.md#group)); the gaps between
+them are composed. A long list or a rail of cards then costs a thin strip per frame, whatever its children, and no
+memory.
+
 With `$cache` the whole content is kept as one image in external RAM, built once and copied at each position; it is
 built again only when something in the content changes. It takes 2 bytes per pixel of the content (plus 1 for its
 transparency), out of the caches' budget (see [Performance](./performance.md)). That budget is about half of the

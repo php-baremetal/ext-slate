@@ -8,7 +8,8 @@
    Time. Times are int64 microseconds on any clock the caller chooses (the engine uses the vsync time of the
    frame). A sample is computed from the time elapsed since the start, never accumulated from frame to frame: a
    tween sampled every 16 ms or every 100 ms gives the same value at the same instant, and an endless tween stays
-   exact after any time. The delay comes once, before the first run. Run k (0-based) covers
+   exact after any time. The delay comes once, before the first run; a negative delay starts the tween that far
+   into its runs (as CSS's negative animation-delay: a loop started in the middle of its cycle). Run k (0-based) covers
    [start + delay + k * ms, start + delay + (k + 1) * ms); with yoyo, the odd runs play the curve backwards
    (value at ease(1 - p)), so the run goes from `to` back to `from`. A tween with repeat r >= 0 is done at
    start + delay + (r + 1) * ms (paused time added), and then gives its final values exactly: `to`, or `from` when
@@ -19,6 +20,11 @@
    (to - from) * eased), the step rounded to the nearest integer with halves away from zero (so towards the
    target: 0x00 -> 0xFF at 1/2 is 0x80, 0xFF -> 0x80 at 1/2 is 0xBF), then clamped to 0..255. Whole-pixel
    properties (blur) are the caller's to round.
+
+   Steps. With slate_tween_set_fps(t, fps) (1..255; 0, the default: every sample) the time of a sample is taken
+   down to a multiple of 1/fps s from the start: the values change at most fps times a second, at the same instants
+   whoever samples them (the frames of any panel, any rate), and the end still gives the final values at its time.
+   A large, soft change (a glow that breathes, a slow turn) then costs fps frames a second, not the panel's rate.
 
    Pause. slate_tween_pause freezes the tween at the time given (samples give the values of that instant);
    slate_tween_resume moves the start by the time spent paused, so the pause does not count and the end moves by
@@ -54,8 +60,11 @@ typedef enum {
     SLATE_EASE_OUT_BACK,      /* c1 = 1.70158: goes past 1 (about 1.1) before settling */
     SLATE_EASE_OUT_BOUNCE,    /* n1 = 7.5625, d1 = 2.75: touches 1 three times before the end */
     SLATE_EASE_OUT_ELASTIC,   /* c4 = 2 pi / 3: oscillates around 1 */
+    SLATE_EASE_IN_SINE,       /* 1 - cos(t pi / 2) */
+    SLATE_EASE_OUT_SINE,      /* sin(t pi / 2) */
+    SLATE_EASE_IN_OUT_SINE,   /* (1 - cos(t pi)) / 2: a yoyo of it is a cosine (a point turning, seen from a side) */
 } slate_ease_t;
-#define SLATE_EASE_COUNT 10
+#define SLATE_EASE_COUNT 13
 
 /* The curve at t (the standard Penner / easings.net formulas): t <= 0 gives exactly 0, t >= 1 exactly 1. */
 float slate_ease(slate_ease_t e, float t);
@@ -74,13 +83,21 @@ typedef struct slate_tween slate_tween_t;
 size_t slate_tween_size(int n);
 
 /* A tween of n properties (copied, 0..255; their types NUM or COLOR) started at start_us, ms (>= 1) long per run,
-   after delay_ms (>= 0), with repeat (-1 = always, else the number of runs after the first) and yoyo. NULL on a
+   after delay_ms (negative: started that far into its runs), with repeat (-1 = always, else the number of runs after the first) and yoyo. NULL on a
    bad argument or out of memory. */
 slate_tween_t *slate_tween_new(const slate_tween_prop_t *props, int n, int64_t start_us, int ms, slate_ease_t ease,
                                int delay_ms, int repeat, bool yoyo);
 /* The same, not started: it starts when the tween it is chained after is done (slate_tween_set_next). */
 slate_tween_t *slate_tween_new_chained(const slate_tween_prop_t *props, int n, int ms, slate_ease_t ease,
                                        int delay_ms, int repeat, bool yoyo);
+/* t's values change at most fps times a second (see Steps above); 0: at every sample. */
+void slate_tween_set_fps(slate_tween_t *t, int fps);
+int slate_tween_fps(const slate_tween_t *t);
+/* The next instant after now_us at which t's values may change: its start until a sample took its values (with a
+   negative delay they differ from the element's at once), now_us for a tween without steps or one that starts at
+   its first sample, else its next step on the grid (or its end, when sooner); INT64_MAX when t is not started,
+   paused or done. */
+int64_t slate_tween_next_change_us(const slate_tween_t *t, int64_t now_us);
 /* Frees t (NULL allowed); its next tween is left alone. */
 void slate_tween_free(slate_tween_t *t);
 

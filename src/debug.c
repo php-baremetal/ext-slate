@@ -36,6 +36,32 @@ void slate_debug_frame(slate_debug_t *d, uint32_t frame_us, uint32_t compose_us,
     }
 }
 
+void slate_debug_carry(slate_debug_t *d, uint64_t px, int rects, uint32_t us)
+{
+    d->carry_frames++;
+    d->carry_rects += (uint32_t)(rects > 0 ? rects : 0);
+    d->carry_area += px;
+    d->carry_us += us;
+}
+
+void slate_debug_blit(slate_debug_t *d, uint64_t px)
+{
+    d->blit_area += px;
+}
+
+void slate_debug_scroll(slate_debug_t *d, float v, float dv, uint32_t dt_us)
+{
+    d->sc_frames++;
+    d->sc_v += v;
+    if (dv >= 0.0f) {
+        d->sc_dv += dv;
+        d->sc_dv_n++;
+    }
+    if (dt_us > d->sc_gap_us) {
+        d->sc_gap_us = dt_us;
+    }
+}
+
 bool slate_debug_over(slate_debug_t *d, char *line, size_t cap)
 {
     if (!d->over_us) {
@@ -71,6 +97,25 @@ bool slate_debug_tick(slate_debug_t *d, int64_t now_us, uint32_t elements, uint3
                  (unsigned)(pct + 0.5), (unsigned)avg(d->rects, n), (unsigned)elements, (unsigned)avg(d->drawn, n),
                  (unsigned)avg(d->culled, n), (unsigned)avg(d->hit, n), (unsigned)avg(d->miss, n),
                  (unsigned)d->cmds);
+        uint32_t k = d->carry_frames;
+        size_t len = strlen(line);
+        if (k && len < cap) {
+            double cpct = screen_px ? 100.0 * (double)d->carry_area / ((double)screen_px * k) : 0.0;
+            snprintf(line + len, cap - len, " | carry %u%% in %u rects (%.1f ms)", (unsigned)(cpct + 0.5),
+                     (unsigned)avg(d->carry_rects, k), d->carry_us / 1000.0 / k);
+        }
+        len = strlen(line);
+        if (d->sc_frames && len < cap) {
+            double v = d->sc_v / d->sc_frames;
+            double jit = d->sc_dv_n && v > 0 ? 100.0 * d->sc_dv / d->sc_dv_n / v : 0.0;
+            snprintf(line + len, cap - len, " | scroll %u fr, %.2f px/ms, jitter %u%%, gap %u ms",
+                     (unsigned)d->sc_frames, v, (unsigned)(jit + 0.5), (unsigned)((d->sc_gap_us + 500) / 1000));
+            len = strlen(line);
+            if (d->blit_area && len < cap && screen_px) {
+                snprintf(line + len, cap - len, ", moved %u%%",
+                         (unsigned)(100.0 * (double)d->blit_area / ((double)screen_px * d->sc_frames) + 0.5));
+            }
+        }
     }
     slate_debug_init(d, now_us);
     return true;

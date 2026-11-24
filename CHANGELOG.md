@@ -1,5 +1,183 @@
 # Changelog
 
+## 1.4.0
+
+- Changed: the default cache budget's cap grows with a large screen: twice the underlay (`w * h * 2` bytes, which
+  lives in the same budget) when that is more than 2 MB, so that the underlay takes at most half of it (1280 x 720:
+  up to 3.5 MB instead of 2 MB). Screens up to about 1024 x 512 keep 2 MB. It is still at most half of the largest
+  external block at start. C: `slate_cache_budget_cap()`.
+- Added: `Element::animate(..., int $fps = 0)`: 1..255 changes the tween's values at most that many times a second,
+  on a grid of 1/fps s from its start (the same instants on any panel); 0, the default, at every frame as before.
+  Between its steps nothing is composed: a large, slow change (a glow that breathes) costs fps frames a second
+  instead of the panel's rate. `\ValueError` `fps must be between 0 and 255`. C: `slate_tween_set_fps()`, the
+  spec's `fps`. `Tween::then(..., int $fps = 0)` takes it too, for a chained step of a stepped animation.
+- Changed: while only tweens with `$fps` run (nothing else animates, nothing is dirty), the compositor sleeps until
+  their next step instead of waking at every refresh of the panel to sample them. C: `slate_tween_next_change_us()`.
+- Changed: an element animated only by tweens with `$fps` stays in the underlay (the still image under what moves,
+  up to 16 such elements) when it changes: a step gives up only its area there instead of ending the still run at
+  it (before, its first change took it and every still element above it out of the underlay for good: drawn again
+  in every frame wherever something moved over them). Several such elements stepping at different instants all stay
+  in it. Once its stepped tweens end or stop, or PHP writes it, a change is an ordinary one again. The same pixels.
+  C: `slate_el_t::stepped` (set by the engine), `slate_compose_under_stats()`.
+- Changed: `animate()`'s `$delay` may be negative: the tween starts that far into its runs (CSS's negative
+  `animation-delay`), so a loop can start in the middle of its cycle. The `\ValueError` `delay must be 0 or more` is
+  gone; `delay must be at least -2147483647` below that.
+- Added: the easing curves `Ease::InSine`, `Ease::OutSine` and `Ease::InOutSine` (`SLATE_EASE_IN_SINE`, ...): a
+  yoyo loop of `InOutSine` is a cosine, so a point turning on a circle is two of them (x and y), a quarter of a turn
+  apart.
+- Added: `Group::$opaque` (`int|bool`, default `false`; also a constructor parameter after `$shadow`), the app's
+  promise that the group's content covers its box with opaque pixels: `true` the whole box, `0..254` the box without
+  corners of that radius. While the group is drawn from its cache at opacity 1 without blur, what is under that
+  interior is not drawn, and a `Scroll`'s move copies it from the frame shown even over a background that is not one
+  colour. `\ValueError` `Baremetal\Slate\Group::$opaque must be a bool or a corner radius between 0 and 254`. C:
+  `SLATE_PROP_OPAQUE` (NUM, `< 0` none, `r >= 0` the radius).
+- Changed: a `Scroll` draws a drag where the finger was at the frame's time (resampled between the touch points, a
+  little in the past: as late as the points arrive, at most 40 ms), not at the last point delivered: even steps for
+  an even finger whatever the touch rate and the delivery; the release goes on from where the content is drawn.
+- Changed: on a double-buffered panel whose driver has `carry` (ext-display 1.2), a scroll's move by whole pixels is
+  copied from the frame shown and only the uncovered strip is composed, when that gives the same pixels (nothing else
+  changes in the view, the scroll and the groups around it at opacity 1 without shadow or blur, one colour under
+  it, at most four elements over or under part of it, composed around).
+- Changed: with `slate-debug`, the console lines are written on the board by a small task below the compositor's
+  priority (8 lines queued; a line that finds the queue full is written at once): the compositor no longer stalls
+  about 22 ms on the UART once a second (a visible hitch in a scroll or an animation while the counter shows).
+- Added: the debug line's ` | scroll N fr, V px/ms, jitter J%, gap G ms[, moved M%]` in a second where a scroll moved.
+- Changed: on a double-buffered panel whose driver has `carry` (ext-display 1.2), the changes of the frame before
+  that a frame does not draw again are copied from the frame shown (in up to 64 rectangles; more, or a whole frame
+  before, and they are composed as before) instead
+  of composed again: the same pixels, a small change costs its area once. A copy the driver refuses (a transient
+  error) drops the frame and counts as a refused band (4 frames in a row with nothing accepted stop the engine); the
+  next frame composes those changes instead of copying them, so a driver that keeps refusing its copies still gets
+  every other frame shown. One refused for good stops the engine. The
+  debug line gets ` | carry N% in M rects (T ms)` in a second where frames copied.
+- Changed: a `Circle` that draws only its border (no fill, no shadow, not inside a cached group) redraws only the ring
+  between its old and new outline when its `r`, `opacity`, `border` or `borderColor` change (a growing ripple), not its
+  whole box: the same pixels, under half the area for a ripple's step.
+- Changed: a `Circle` filled with one colour (any alpha, no gradient, no shadow, not inside a cached group) that
+  moves by less than a quarter of its radius redraws only the band around its outline, not its whole box: a large
+  disc drifting a few pixels a frame (a liquid surface) costs its edge.
+- Changed: `SlideButton`'s hint follows the CSS it was drawn from: the shine is a 60 px band at 25 % running under the
+  label from under the knob to about 250 px into the track, ease in-out (before: 40 px at 35 %, linear, over the
+  whole label); the chevrons follow the label (label, 6 px, an 18 px icon, centred together right of x 40) and nudge
+  in opacity (.5 → 1) as well as 8 px.
+- Added: theme tokens for the new controls and the keyboard, `public readonly` like the others and set by name in the
+  constructor after the 23 of 1.3.0 (unchanged): `ScreenShape $shape = ScreenShape::Rect` (`enum ScreenShape { case
+  Rect; case Round; }`: how the on-screen keyboard shows; Slate does not guess it from the size), `int $key =
+  0x1A222D` (the keys' background), `int $keyH = 48` (32..80, a key's height on `Rect`), `int $keyGap = 6` (2..16),
+  `string $fontKey = 'default'` (the keys and the text of a `TextField`) and `int $stepDragPx = 24` (8..96, the drag
+  for one step of a vertical `Stepper`). `\ValueError` `Baremetal\Slate\Theme::$key must be a color, 0xRRGGBB`,
+  `...::$keyH must be between 32 and 80`, `...::$keyGap must be between 2 and 16`, `...::$stepDragPx must be between
+  8 and 96`, `$fontKey` with the message of the other fonts.
+- Added: `class HoldButton extends Button`, an action that acts only when held. `new HoldButton(int|float $x,
+  int|float $y, string $text, Variant $variant = Variant::Danger, Size $size = Size::Medium, int $w = 0, Shape
+  $shape = Shape::Rounded, ?string $icon = null, int $holdMs = 1000)`: the look of a `Button`; at the press a fill
+  (the variant's colour at 35 %: `danger`, `accent` for `Primary` and `Outline`, `text` for `Secondary` and `Ghost`)
+  grows from the left in `$holdMs`, linear; at the end `onConfirm(): void` (empty) then the callback of
+  `confirmed(?\Closure $fn): static`, full for 200 ms, gone in 150 ms; released early, a `Cancel`, the finger out or
+  `$enabled = false`: back to empty in 150 ms, nothing notified. A `Tap` reaches neither `onTap()` nor the `Tap`
+  callback. `public int $holdMs` is `Element::$holdMs` (200..10000 here: `\ValueError`
+  `Baremetal\Slate\HoldButton::$holdMs must be between 200 and 10000`), so the touch's `Hold` also comes around the
+  confirmation. The fill is the compositor's: PHP wakes for the `Hold` and the confirmation only.
+- Added: `class SlideButton extends Control`, slide to confirm. `new SlideButton(int|float $x, int|float $y, int $w,
+  string $label, bool $hint = true)`: a pill `$w` × 64 (`accent` at 8 % over `bg`, a border in `accent` at 40 %) with a
+  56 px knob (`accent`, a chevron in `bg`, a glow when shadows are built) and the label in `accent`. A press never
+  moves the knob; it then follows the finger by as much as the finger moves, between its ends. Released at 90 % or
+  more: it runs to the end in 120 ms, `public readonly bool $done` turns `true`, `onConfirm()` then the callback of
+  `confirmed()`; before (or a `Cancel`): it springs back in 250 ms (`OutBack`), nothing notified. While it runs to
+  the end and while `$done` it takes no touch; `reset(): void` brings it back in 250 ms without a notification.
+  `public string $label`; `public bool $hint`: two chevrons that move every 1.4 s and, with gradients built, a shine
+  band across the label every 2.6 s, both the compositor's. `\ValueError` `Baremetal\Slate\SlideButton::$w must be
+  at least 160` (and at most 32767).
+- Added: `class Stepper extends Control` and `enum Orientation { case Horizontal; case Vertical; }`. `new
+  Stepper(int|float $x, int|float $y, int|float $value = 0, int|float $min = 0, int|float $max = 100, int|float
+  $step = 1, Orientation $orientation = Orientation::Horizontal, string|\Closure $format = '%g', bool $wrap = false,
+  int $w = 0)`: `Horizontal` is `-` value `+` with keys of 48 × 48 (`w: 0`: from the wider formatted end, padding 12);
+  `Vertical` is an up key (`$w` × 44), a value box of 156 (`well`, an `accent` border) and a down key (`w: 0` gives
+  124). The value in `fontDisplay`. A tap steps once (`onChange()` at once, then `onCommit(int|float $value): void`
+  and `committed(?\Closure $fn): static` at the release); a held key repeats after 400 ms, every 120 ms, every 50 ms
+  after 2 s, on the controls' timer; the vertical box steps with a drag of `$theme->stepDragPx` px. Without `$wrap`
+  a key whose step changes nothing is at 40 % and takes no press; with it past `$max` goes to `$min` and back.
+  `$format`: a printf format with one numeric conversion (formatted in C) or a `Closure(float): string`. `public
+  int|float $value`, `$min`, `$max`, `$step`, `public string|\Closure $format`, `public bool $wrap`, `public readonly
+  Orientation $orientation`. A write of `$value` from the code outside the range throws. `\ValueError`
+  `Baremetal\Slate\Stepper::$min must be less than $max`, `...::$step must be greater than 0`,
+  `...::$<value|min|max|step> must be a finite number`, `...::$value must be between $min and $max`, `...::$format
+  must hold one numeric conversion, as '%g' or '%02d'`, `...::$w must be between 0 and 32767`; `\TypeError`
+  `...::$format must return a string, <type> returned`.
+- Added: `class Card extends Control` and `enum CardVariant { case Plain; case Gradient; case Outline; }`. `new
+  Card(int|float $x, int|float $y, int $w, int $h, CardVariant $variant = CardVariant::Gradient, bool $shadow =
+  false)`: a themed container (radius the theme's + 4; `Gradient` from `surface` 4 % toward white to `surface`,
+  `Plain` `surface`, `Outline` a `borderStrong` border); `add()` and `remove()` take its children, in its coordinates,
+  cut to its rectangle (not to the rounded corners). `$shadow` stays `Group`'s `?Shadow`, drawn under the background;
+  the constructor's `bool $shadow` sets `new Shadow(0, 10, 30, 0x80000000)` (none without shadows built). `public
+  CardVariant $variant`; `public bool $selected = false` (a 1.5 px `accent` border and an `accent` tint at 10 % in
+  200 ms); `public bool $touchable = false`, which turns `true` by itself when the class overrides `onTap()` or a
+  `Tap` callback is set (`off(TouchType::Tap)`: `false` again) until the code writes it; a touchable card has the
+  pressed look. `\ValueError` `Baremetal\Slate\Card::$w must be between 1 and 32767` (and `$h`).
+- Added: `class TextField extends Control`, one line of text. `new TextField(int|float $x, int|float $y, int $w,
+  string $text = '', string $placeholder = '', int $maxLength = 64, bool $password = false, bool $reveal = false)`:
+  `$w` × 54, a `well` with a 1.5 px border, the text in `fontKey`, the placeholder in `textMuted`; the text is
+  printable Latin-1 (U+0020-U+007E, U+00A0-U+00FF) held as UTF-8, at most `$maxLength` characters (1..256), and
+  scrolls to keep the cursor in view. `$password`: dots, one every 14 px; `$reveal`: an eye key that shows the text
+  while the field has the focus. One field at a time has the focus (`public readonly bool $focused`, `focus():
+  static`, `blur(): static`, a tap on the field): a border and a ring in `accent`, a 2 px cursor that blinks every
+  500 ms (the one thing that wakes a still screen: twice a second, the cursor's rectangle only). The focus goes at
+  `blur()`, after Enter, at a tap outside the keyboard (`Rect`) or on its × key (`Round`), when the field is hidden,
+  removed or disabled, when a `Dialog` opens over it, at another `show()` and when the Slate stops. Typing calls
+  `onChange(string $text)` then `changed()`, at most once per frame; Enter calls `onSubmit(string $text): void`
+  then the callback of `submitted(?\Closure $fn): static`. `public string $text`, `$placeholder`, `public int
+  $maxLength`, `$cursor`, `public bool $password`, `$reveal`: a write redraws without a notification. `\ValueError`
+  `Baremetal\Slate\TextField::$w must be between 80 and 32767`, `...::$maxLength must be between 1 and 256`,
+  `...::$maxLength must be at least the text's length (<n>)`, `...::$text must hold only printable Latin-1
+  characters (U+0020-U+007E, U+00A0-U+00FF)`, `...::$text must be at most <n> characters`, `...::$cursor must be
+  between 0 and <n>`; `\Error` `...::focus() needs the field in the scene shown`.
+- Added: the on-screen keyboard (no class), opened by the focus of a `TextField`, above the scene, its dialogs and the
+  toasts. `Rect`: a panel `4 × keyH + 5 × keyGap` high rises from the bottom in 250 ms (`OutCubic`), and the scene shown
+  rises with it when the field would be covered. `Round`: it fades in over the whole screen in 200 ms (part by part, as
+  a flat group), with a copy of the field at the top, an × key and the rows cut to the circle; it needs a screen of at
+  least 360 px (on 360 × 360 the narrowest keys are 16 px wide). Three pages (letters, `?123`, `#+=`), a shift (one tap:
+  once; two within 300 ms: locked), the Latin-1 accents of `a e i o u y c n s` on a 400 ms press, a backspace that
+  repeats after 400 ms every 80 ms, Enter drawn in `accent`. The key under the finger is pressed (12 % toward white in
+  80 ms) and the one under it at the release is typed. It is built at the first focus and kept until the Slate stops;
+  closed, it is hidden and costs nothing per frame.
+- Added: double-buffered panels (ext-display 1.2, `display_band_ops_t::frames` 2): each frame draws the regions
+  changed in it and in the frame before into the frame the panel does not show, then calls the driver's `present()`;
+  such a panel is not raced (the frame shows whole from the panel's next frame), and the wait for the switch counts as
+  `wait` in the debug line. After the start or a lost picture the first two frames are whole. A frame is never shown
+  part-sent: when the switch does not come in time (`BM_ERR_TIMEOUT` from `begin()`, while the flash is written) or
+  a band is refused, the frame is dropped and sent again at the next refresh; a `present()` that times out leaves the
+  frame hidden and the next frame shows it. Of these errors, only `BM_ERR_INVALID_STATE` stops Slate.
+- Added: bands in the CPU's byte order when the driver asks for them (`display_band_ops_t::cpu_order`): the
+  compositor does not swap the bytes.
+- Changed: the description of the `slate-controls` build option names the new controls and the keyboard; with
+  `false` none of the classes, enums and theme parameters above exist, nor the keyboard.
+- Changed: with a multi-touch controller (ext-input 1.1), Slate follows the first finger down and ignores the others
+  until it is released.
+- Changed: requires php-baremetal/ext-display ^1.2.
+- Changed: the compositor's scratch (internal RAM, for groups composed offscreen and cache builds) is kept only when a
+  block of 8 KB of internal RAM stays free beside it (`SLATE_SCRATCH_FLOOR` in `slate_config.h`), else a smaller one
+  is tried, then none (a group's fade is flat). It took the last internal RAM before: on Waveshare
+  ESP32-S3-Touch-LCD-5B it filled the RTC heap at the first dialog while Wi-Fi was joining a WPA3 network. With the
+  floor not free, one try per request instead of one per halved size.
+- Fixed: the firmware links on the ESP32-P4 (RISC-V): the pixel code's functions start on 64-byte boundaries on
+  Xtensa only (`slate_speed.h`); on RISC-V the alignment moved the flash code past the image header that ESP-IDF's
+  linker script keeps (".flash.text overlaps .flash_rodata_dummy"). ESP32-S3 builds are unchanged.
+- Fixed: with only tweens with `$fps` running, a batch that changes the scene's shape (a tween added or stopped, a
+  visibility, a `show()`) applied when a step was due no longer delays that step by one step.
+- Fixed: with only tweens with `$fps` running, a new one with a negative `$delay` shows its first value at once, not
+  one step later (`slate_tween_next_change_us()` gives its start until it is first sampled; a tween chained after
+  one already done is due at once).
+- Fixed: on a double-buffered panel, a `begin()` the driver refuses with a transient error (the switch that did not
+  come in time) counts as a refused band: 4 frames in a row with nothing accepted stop the engine, as for pushes.
+- Docs: `docs/usage/text-input.md` (new), `docs/usage/controls.md` (HoldButton, SlideButton, Stepper, Card),
+  `docs/usage/theme.md` (the new tokens, `ScreenShape`), `docs/usage/performance.md` (the scratch's floor;
+  Controls, part 2: the keyboard, the cursor, memory per control, firmware; Large panels: 1024 × 600 RGB at 29.8 Hz (26 MHz, the board
+  default), with figures at 30.58 Hz (the measured ceiling) and 24.08 Hz for comparison; No tearing:
+  double-buffered panels), `docs/usage/touch.md` (Several fingers), `effects-and-options.md`, `overview.md`, `index.md`; IDE stub.
+  The `06-display/slate-controls-2` example shows the new controls and the round keyboard on the 360 × 360 panel;
+  `06-display/slate-controls-wide` shows the controls on the 1024 × 600 panel of the Waveshare
+  ESP32-S3-Touch-LCD-5B.
+
 ## 1.3.0
 
 - Added: themes. `final class Theme` holds the look of the controls: 14 colours (`$bg`, `$surface`, `$raised`,

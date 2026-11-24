@@ -37,6 +37,7 @@
  * object (tg: tbg, tdot, ttext) with ids of their own (sl_id_new()), faded up (t1) and, after $ms, out (t2, chained
  * after t1): internal tweens (SL_TWEEN_CTL, no TweenDone). The end of t2 frees the toast (sl_ctl_wait), as does a new
  * toast, which replaces the one shown at once: nothing stays in the layer, caches included, once a toast is over.
+ * The on-screen keyboard (php_slate_keyboard.c) lives in the same layer (sl_top_layer()); a toast goes under it.
  */
 #include <limits.h>
 #include <stdint.h>
@@ -70,6 +71,7 @@ typedef struct {
     slate_engine_t *engine;
     bool hook;                                   /* display_vsync_hook() set */
     bool touching;                               /* sl_touch_start() done */
+    int finger;                                  /* the id of the finger followed (-1: none down) */
     int sw, sh;                                  /* the screen */
 #if SLATE_HAS_CONTROLS
     bool shown;                                  /* show() was called (the theme is fixed from then on) */
@@ -238,6 +240,33 @@ static void call0(zend_object *obj, const char *lcname)
     }
 }
 
+/* One finger until Slate routes several (a multi-touch controller raises one event per finger): the id of the first
+   Pressed is followed until its Released; other ids are ignored. ext-input 1.0 has no id: 0. */
+static bool sl_finger_ok(sl_slate_t *s, zend_object *event)
+{
+    zval rv;
+    zval *zid = zend_read_property(event->ce, event, "id", sizeof("id") - 1, 1, &rv);
+    int id = (zid && Z_TYPE_P(zid) == IS_LONG) ? (int)Z_LVAL_P(zid) : 0;
+    zend_string *name = event->ce->name;
+    if (zend_string_equals_literal_ci(name, "Baremetal\\Input\\Gesture")) {
+        return true;
+    }
+    if (zend_string_equals_literal_ci(name, "Baremetal\\Input\\Pressed")) {
+        if (s->finger >= 0 && s->finger != id) {
+            return false;
+        }
+        s->finger = id;
+        return true;
+    }
+    if (id != s->finger) {
+        return false;
+    }
+    if (zend_string_equals_literal_ci(name, "Baremetal\\Input\\Released")) {
+        s->finger = -1;
+    }
+    return true;
+}
+
 /* A touch event of the bus, when it comes from this Slate's Touch: to the elements of the active scene or to its
    onTouch() (php_slate_touch.c); none while a transition runs (from its show() to its end). */
 static void sl_touch(zend_object *event, void *arg)
@@ -249,6 +278,9 @@ static void sl_touch(zend_object *event, void *arg)
     zval rv;
     zval *dev = zend_read_property(event->ce, event, "device", sizeof("device") - 1, 1, &rv);
     if (!dev || Z_TYPE_P(dev) != IS_OBJECT || Z_OBJ_P(dev) != s->touch) {
+        return;
+    }
+    if (!sl_finger_ok(s, event)) {
         return;
     }
     if (sl_trans_running()) {
@@ -266,6 +298,7 @@ static const char *const touch_classes[TOUCH_CLASSES] = {
 /* Stops what s started: TE hook, engine, panel claim, hooks of ext-events; drops its references. */
 static void sl_stop(sl_slate_t *s)
 {
+    s->finger = -1;
     if (s->engine) {
         for (int i = 0; i < TOUCH_CLASSES; i++) {
             if (s->touch_ce[i]) {
@@ -288,6 +321,8 @@ static void sl_stop(sl_slate_t *s)
         s->engine = NULL;
         sl_g.engine = NULL;
         sl_g.slate = NULL;
+        /* the focus goes without a notification (no engine: nothing sent; the next realization draws the rest) */
+        sl_text_leave(true);
         if (!slate_engine_stop(e)) {
             /* read after the stop, which gives the reason it failed; e is not freed when it returns false */
             const char *err = slate_engine_error(e);
@@ -298,6 +333,8 @@ static void sl_stop(sl_slate_t *s)
         sl_due_stop();          /* HoldDue: no more Hold, no more ends of the controls' animations */
 #if SLATE_HAS_CONTROLS
         sl_ctl_due_stop();      /* the waiters go (no PHP call); the toast with its engine */
+        sl_ctl_timer_stop();    /* the controls' timer: its slots go without running */
+        sl_kb_stop();           /* the keyboard's state (its elements went with the engine) */
         s->layer = s->tg = s->tend = 0;
         memset(s->tparts, 0, sizeof s->tparts);
 #endif
@@ -373,6 +410,7 @@ static bool sl_start(sl_slate_t *s, zend_object *display, zend_object *touch)
     s->sw = ops->width;
     s->sh = ops->height;
     s->hook = has_te;
+    s->finger = -1;
     sl_g.engine = e;
     sl_g.slate = &s->std;
     if (++sl_g.gen == 0) {
@@ -649,6 +687,8 @@ PHP_METHOD(SlateSlate, show)
         RETURN_THROWS();
     }
 #if SLATE_HAS_CONTROLS
+    /* the focused field loses the focus without a notification, and the keyboard goes at once */
+    sl_text_leave(true);
     /* the dialogs of the scene left that are closing end now (their animation would pause with the scene) */
     if (s->scene && (!sl_dialog_leave(sl_obj(s->scene)) || !s->engine)) {
         RETURN_THROWS();
@@ -791,6 +831,26 @@ static bool cmd_add(uint32_t id, uint32_t parent)
     return sl_push(&c);
 }
 
+uint32_t sl_top_layer(void)
+{
+    if (!sl_g.slate) {
+        return 0;
+    }
+    sl_slate_t *s = slate_of(sl_g.slate);
+    if (!s->engine) {
+        return 0;
+    }
+    if (!s->layer) {
+        uint32_t layer = sl_id_new();
+        slate_cmd_t top = { .kind = SLATE_CMD_TOP, .id = layer };
+        if (!cmd_new(layer, SLATE_EL_GROUP) || !sl_push(&top)) {
+            return 0;
+        }
+        s->layer = layer;
+    }
+    return s->layer;
+}
+
 /* The toast shown goes: FREE of its parts and its group (its tweens stop with it); its waiter too. false with an
    exception (what is left stays until the Slate stops). */
 static bool toast_drop(sl_slate_t *s)
@@ -889,13 +949,8 @@ PHP_METHOD(SlateSlate, toast)
         tw = tmax;
     }
     slate_ctl_box_t b = slate_ctl_toast(s->sw, s->sh, tw);
-    if (!s->layer) {
-        uint32_t layer = sl_id_new();
-        slate_cmd_t top = { .kind = SLATE_CMD_TOP, .id = layer };
-        if (!cmd_new(layer, SLATE_EL_GROUP) || !sl_push(&top)) {
-            RETURN_THROWS();
-        }
-        s->layer = layer;
+    if (!sl_top_layer()) {
+        RETURN_THROWS();
     }
     if (!toast_drop(s)) {
         RETURN_THROWS();
@@ -931,6 +986,10 @@ PHP_METHOD(SlateSlate, toast)
               && cmd_set(tx, SLATE_PROP_COLOR, slate_v_color(sl_rgb(th->c[SL_T_TEXT])))
               && cmd_add(bg, tg) && cmd_add(dot, tg) && cmd_add(tx, tg) && cmd_add(tg, s->layer);
     if (!ok) {
+        RETURN_THROWS();
+    }
+    sl_kb_raise(s->layer);   /* the on-screen keyboard stays above the toast (the same batch) */
+    if (EG(exception)) {
         RETURN_THROWS();
     }
     uint32_t t1 = sl_tween_ctl_id(false), t2 = t1 ? sl_tween_ctl_id(true) : 0;
@@ -1159,6 +1218,6 @@ zend_module_entry slate_module_entry = {
     NULL,
     PHP_RSHUTDOWN(slate),
     PHP_MINFO(slate),
-    "1.3.0",
+    "1.4.0",
     STANDARD_MODULE_PROPERTIES
 };

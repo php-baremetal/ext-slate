@@ -23,10 +23,22 @@
  *     width is the content plus the paddings, so it starts at the padding). No text and an icon: the icon centred.
  * The size: h from the theme ($size), w given or from the content (slate_ctl_button_w()). A write sends only the SETs
  * whose value changed (the values sent are kept in the state).
+ *
+ * HoldButton (a Button, base SL_HOLD_BUTTON, the same parts plus one): fill, a ROUNDRECT right above bg (below the
+ * icon and the label), at bg's place and radius, W 0 at rest, the variant's colour at SLATE_CTL_HOLD_PCT % (Danger:
+ * danger; Primary, Outline: accent; Secondary, Ghost: text). Press: its W grows to the button's width in $holdMs
+ * (Linear), an internal tween whose end is waited for (sl_ctl_wait); the end: onConfirm(), then the callback of
+ * confirmed() (cb2), the fill full SLATE_CTL_HOLD_KEEP_MS, gone in SLATE_CTL_HOLD_BACK_MS (OPACITY), then W back to 0
+ * in 1 ms. Release before the end, Cancel ($enabled false gives one), Move out of (0, 0, w, h): the wait goes, W back
+ * to 0 in SLATE_CTL_HOLD_BACK_MS (OutCubic), no notification. Its Tap reaches no handler (ops.no_tap). $holdMs is
+ * Element's (redeclared, 200..10000: php_slate_elements.c), read at each Press; the touch's Hold comes around the
+ * same time (no order guaranteed with onConfirm()). The fill is the compositor's: while held, PHP wakes only for the
+ * touch's Hold and for the confirmation.
  */
 #include <string.h>
 
 #include "php.h"
+#include "zend_closures.h"
 #include "zend_enum.h"
 #include "zend_exceptions.h"
 
@@ -37,19 +49,19 @@
 
 #if SLATE_HAS_CONTROLS
 
-static zend_class_entry *sl_button_ce;
+static zend_class_entry *sl_button_ce, *sl_hold_button_ce;
 
 enum { V_PRIMARY, V_SECONDARY, V_GHOST, V_DANGER, V_OUTLINE };
 static const char *const variant_names[] = { "Primary", "Secondary", "Ghost", "Danger", "Outline" };
 static const char *const shape_names[] = { "Pill", "Rounded" };
 
-static uint32_t s_off_text, s_off_variant, s_off_fill, s_off_color;
+static uint32_t s_off_text, s_off_variant, s_off_fill, s_off_color, s_off_hold_ms;
 static zend_string *s_x_name, *s_y_name;
 
 /* What was sent to the parts (or would be, before the control is realized). */
 typedef struct {
-    float w, h, radius, border, lx, ly, ix, iy;
-    uint32_t fill, bcolor, tcolor;
+    float w, h, radius, border, lx, ly, ix, iy, hh, hr;
+    uint32_t fill, bcolor, tcolor, hfill;
 } button_sent_t;
 
 typedef struct {
@@ -60,6 +72,11 @@ typedef struct {
     slate_image_t *icon;
     int bg, ic, lb;    /* part indexes (ic -1: no icon) */
     button_sent_t s;
+    /* a HoldButton */
+    int hf;            /* the fill's part index; -1: a Button */
+    bool filling;      /* the fill grows (pressed, not ended) */
+    uint32_t tw[2];    /* its running internal tweens (0: none) */
+    uint32_t twait;    /* the growth's tween, waited for (0: none) */
 } button_t;
 
 static button_t *st_of(sl_obj_t *o)
@@ -111,6 +128,15 @@ static bool set_color(sl_obj_t *o, int part, slate_prop_t prop, uint32_t *sent, 
     }
     *sent = v;
     return sl_part_set(o, part, prop, slate_v_color(v));
+}
+
+/* A HoldButton's fill colour: the variant's at SLATE_CTL_HOLD_PCT %. */
+static uint32_t hold_colour(sl_obj_t *o, const sl_theme_t *th)
+{
+    int v = sl_enum_case(OBJ_PROP(&o->std, s_off_variant), variant_names, 5);
+    uint32_t c = v == V_DANGER ? th->c[SL_T_DANGER] : v == V_PRIMARY || v == V_OUTLINE ? th->c[SL_T_ACCENT]
+                                                                                       : th->c[SL_T_TEXT];
+    return slate_ctl_alpha(c, SLATE_CTL_HOLD_PCT);
 }
 
 /* Lays the button out and sends what changed (all: everything, the realization). instant: a change of the fill
@@ -186,6 +212,22 @@ static bool apply(sl_obj_t *o, bool all, bool instant, bool text)
     if (all && !sl_part_ease(o, b->bg, 1u << SLATE_PROP_FILL, SLATE_CTL_PRESS_MS, SLATE_EASE_OUT_CUBIC)) {
         return false;   /* after the first fill: it is there at once, later ones slide */
     }
+    if (b->hf >= 0) {
+        /* the fill: empty and opaque at the realization (no tween of a previous engine runs) */
+        if (all) {
+            b->filling = false;
+            b->tw[0] = b->tw[1] = b->twait = 0;
+            if (!sl_part_set(o, b->hf, SLATE_PROP_W, slate_v_num(0))
+                || !sl_part_set(o, b->hf, SLATE_PROP_OPACITY, slate_v_num(1))) {
+                return false;
+            }
+        }
+        if (!set_num(o, b->hf, SLATE_PROP_H, &s->hh, (float)h, all)
+            || !set_num(o, b->hf, SLATE_PROP_RADIUS, &s->hr, radius, all)
+            || !set_color(o, b->hf, SLATE_PROP_FILL, &s->hfill, hold_colour(o, th), all)) {
+            return false;
+        }
+    }
     if (icon) {
         if ((all && !sl_part_set(o, b->ic, SLATE_PROP_IMAGE, slate_v_image(b->icon)))
             || !set_num(o, b->ic, SLATE_PROP_X, &s->ix, ix, all) || !set_num(o, b->ic, SLATE_PROP_Y, &s->iy, iy, all)) {
@@ -244,7 +286,7 @@ static bool button_write(sl_obj_t *o, const char *name, zval *slot, zval *old)
 
 bool sl_button_width(sl_obj_t *o, int w)
 {
-    button_t *b = o->base == SL_BUTTON ? st_of(o) : NULL;
+    button_t *b = o->base == SL_BUTTON || o->base == SL_HOLD_BUTTON ? st_of(o) : NULL;
     if (!b) {
         return true;
     }
@@ -270,7 +312,206 @@ static const sl_ctl_ops_t button_ops = {
     .free = button_free,
 };
 
-/* ---- Button ---- */
+/* ---- HoldButton: the fill ---- */
+
+/* The fill's running tweens stop where they are, and the wait goes. false with an exception. */
+static bool hold_stop(button_t *b)
+{
+    bool ok = true;
+    for (int i = 0; i < 2; i++) {
+        if (b->tw[i]) {
+            ok = sl_part_tween_stop(b->tw[i], false) && ok;
+            b->tw[i] = 0;
+        }
+    }
+    if (b->twait) {
+        sl_ctl_unwait(b->twait);
+        b->twait = 0;
+    }
+    return ok;
+}
+
+static bool hold_tween(sl_obj_t *o, slate_prop_t prop, float to, int ms, int delay, slate_ease_t ease,
+                       uint32_t after, bool cb, uint32_t *id)
+{
+    button_t *b = st_of(o);
+    slate_tween_prop_t tp = { .prop = prop, .type = SLATE_VAL_NUM, .to.num = to };
+    return sl_part_tween(o, b->hf, &tp, 1, ms, delay, ease, 0, after, cb, id);
+}
+
+/* The end of the growth (sl_ctl_due_run), or the Slate stopped (stopped: no PHP call). */
+static void hold_done(zend_object *obj, uint32_t id, bool stopped)
+{
+    sl_obj_t *o = sl_obj(obj);
+    button_t *b = st_of(o);
+    if (!b || b->twait != id) {
+        return;
+    }
+    b->twait = 0;
+    b->tw[0] = 0;
+    b->filling = false;
+    if (stopped) {
+        return;   /* the engine is gone: the realization of the next Slate starts it empty */
+    }
+    /* first the way out (full for KEEP, gone in BACK, then empty and opaque again), so an exception of the
+       notifications leaves no full fill behind */
+    if (!hold_tween(o, SLATE_PROP_OPACITY, 0, SLATE_CTL_HOLD_BACK_MS, SLATE_CTL_HOLD_KEEP_MS, SLATE_EASE_LINEAR, 0,
+                    false, &b->tw[0])
+        || !hold_tween(o, SLATE_PROP_W, 0, 1, 0, SLATE_EASE_LINEAR, b->tw[0], false, &b->tw[1])) {
+        return;
+    }
+    GC_ADDREF(obj);
+    zend_function *fn = zend_hash_str_find_ptr(&obj->ce->function_table, "onconfirm", sizeof("onconfirm") - 1);
+    if (fn && !(fn->type == ZEND_INTERNAL_FUNCTION && fn->common.scope == sl_hold_button_ce)) {
+        zend_call_known_instance_method_with_0_params(fn, obj, NULL);
+    }
+    if (!EG(exception) && o->ctl && Z_TYPE(o->ctl->cb2) == IS_OBJECT) {
+        zval cb, rv;
+        ZVAL_COPY(&cb, &o->ctl->cb2);   /* kept alive through the call (confirmed(null) inside it) */
+        ZVAL_UNDEF(&rv);
+        call_user_function(NULL, NULL, &cb, &rv, 0, NULL);
+        zval_ptr_dtor(&rv);
+        zval_ptr_dtor(&cb);
+    }
+    OBJ_RELEASE(obj);
+}
+
+/* Press: the fill grows from empty to the width in $holdMs. false with an exception. */
+static bool hold_start(sl_obj_t *o)
+{
+    button_t *b = st_of(o);
+    if (!hold_stop(b) || !sl_realized(o) || !sl_ctl_due_ready()) {
+        return !EG(exception);
+    }
+    int ms = (int)sl_slot_num(o, "holdMs");
+    ms = ms < SLATE_CTL_HOLD_MIN ? SLATE_CTL_HOLD_MIN : ms > SLATE_CTL_HOLD_MAX ? SLATE_CTL_HOLD_MAX : ms;
+    uint32_t id;
+    if (!sl_part_set(o, b->hf, SLATE_PROP_W, slate_v_num(0)) || !sl_part_set(o, b->hf, SLATE_PROP_OPACITY, slate_v_num(1))
+        || !hold_tween(o, SLATE_PROP_W, (float)o->ctl->w, ms, 0, SLATE_EASE_LINEAR, 0, true, &id)) {
+        return false;
+    }
+    if (id) {
+        b->tw[0] = b->twait = id;
+        b->filling = true;
+        sl_ctl_wait(id, &o->std, hold_done, ms);   /* cannot fail: sl_ctl_due_ready() above */
+    }
+    return true;
+}
+
+/* Released early, Cancel, the finger out: the fill goes back to empty, no notification. false with an exception. */
+static bool hold_back(sl_obj_t *o)
+{
+    button_t *b = st_of(o);
+    if (!b->filling) {
+        return true;
+    }
+    b->filling = false;
+    return hold_stop(b) && hold_tween(o, SLATE_PROP_W, 0, SLATE_CTL_HOLD_BACK_MS, 0, SLATE_EASE_OUT_CUBIC, 0, false,
+                                      &b->tw[0]);
+}
+
+static bool hold_touch(sl_obj_t *o, int kind, const sl_touch_t *p, int lx, int ly)
+{
+    (void)p;
+    button_t *b = st_of(o);
+    if (!b) {
+        return true;
+    }
+    switch (kind) {
+    case SL_TOUCH_PRESS:
+        return hold_start(o);
+    case SL_TOUCH_MOVE:
+        if (lx < 0 || ly < 0 || lx >= o->ctl->w || ly >= o->ctl->h) {
+            return hold_back(o);   /* out: no fill until the next Press */
+        }
+        return true;
+    case SL_TOUCH_RELEASE:
+    case SL_TOUCH_CANCEL:
+        return hold_back(o);
+    default:
+        return true;
+    }
+}
+
+static const sl_ctl_ops_t hold_ops = {
+    .realize = button_realize,
+    .touch = hold_touch,
+    .pressed = button_pressed,
+    .write = button_write,
+    .free = button_free,
+    .no_tap = true,
+};
+
+/* ---- Button, HoldButton ---- */
+
+/* The constructor of both (hold_ms -1: a Button). false with an exception. */
+static bool button_construct(zend_object *obj, zval *x, zval *y, zend_string *text, zend_object *variant,
+                             zend_object *size, zend_long w, zend_object *shape, zend_string *icon, zend_long hold_ms)
+{
+    sl_obj_t *o = sl_obj(obj);
+    const char *cls = ZSTR_VAL(obj->ce->name);
+    if (!sl_ctl_need_slate(o)) {
+        return false;
+    }
+    if (!o->ctl || o->ctl->st) {
+        zend_throw_error(NULL, "%s is already constructed", cls);
+        return false;
+    }
+    if (w < 0 || w > 32767) {
+        zend_value_error("%s::$w must be between 0 and 32767", cls);
+        return false;
+    }
+    if (icon && !sl_image_icon_ok(cls, "icon", icon)) {
+        return false;
+    }
+    if (hold_ms >= 0 && (hold_ms < SLATE_CTL_HOLD_MIN || hold_ms > SLATE_CTL_HOLD_MAX)) {
+        zend_value_error("%s::$holdMs must be between 200 and 10000", cls);
+        return false;
+    }
+    obj->handlers->write_property(obj, s_x_name, x, NULL);
+    if (!EG(exception)) {
+        obj->handlers->write_property(obj, s_y_name, y, NULL);
+    }
+    if (EG(exception)) {
+        return false;
+    }
+    zval *slot = OBJ_PROP(obj, s_off_text);
+    zval_ptr_dtor(slot);
+    ZVAL_STR_COPY(slot, text);
+    slot = OBJ_PROP(obj, s_off_variant);
+    zval_ptr_dtor(slot);
+    ZVAL_OBJ_COPY(slot, variant ? variant
+                                : zend_enum_get_case_cstr(sl_variant_ce, hold_ms >= 0 ? "Danger" : "Secondary"));
+    if (hold_ms >= 0) {
+        slot = OBJ_PROP(obj, s_off_hold_ms);
+        zval_ptr_dtor(slot);
+        ZVAL_LONG(slot, hold_ms);
+    }
+    slate_image_t *im = icon ? sl_image_acquire(icon) : NULL;
+    if (icon && !im) {
+        return false;
+    }
+    button_t *b = ecalloc(1, sizeof *b);
+    zval zv;
+    ZVAL_OBJ(&zv, size ? size : zend_enum_get_case_cstr(sl_size_ce, "Medium"));
+    b->size = (uint8_t)sl_size_of(&zv);
+    ZVAL_OBJ(&zv, shape ? shape : zend_enum_get_case_cstr(sl_shape_ce, "Rounded"));
+    b->shape = (uint8_t)sl_enum_case(&zv, shape_names, 2);
+    b->wgiven = (int)w;
+    b->icon = im;
+    b->ic = -1;
+    b->hf = -1;
+    o->ctl->st = b;
+    b->bg = sl_part_add(o, SLATE_EL_ROUNDRECT, -1);
+    if (hold_ms >= 0) {
+        b->hf = sl_part_add(o, SLATE_EL_ROUNDRECT, -1);
+    }
+    if (im) {
+        b->ic = sl_part_add(o, SLATE_EL_IMAGE, -1);
+    }
+    b->lb = sl_part_add(o, SLATE_EL_TEXT, -1);
+    return !EG(exception) && apply(o, false, false, false);   /* the layout (not realized: nothing is sent) */
+}
 
 PHP_METHOD(SlateButton, __construct)
 {
@@ -289,58 +530,58 @@ PHP_METHOD(SlateButton, __construct)
         Z_PARAM_OBJ_OF_CLASS(shape, sl_shape_ce)
         Z_PARAM_STR_OR_NULL(icon)
     ZEND_PARSE_PARAMETERS_END();
-    zend_object *obj = Z_OBJ_P(ZEND_THIS);
-    sl_obj_t *o = sl_obj(obj);
-    const char *cls = ZSTR_VAL(obj->ce->name);
-    if (!sl_ctl_need_slate(o)) {
+    if (!button_construct(Z_OBJ_P(ZEND_THIS), x, y, text, variant, size, w, shape, icon, -1)) {
         RETURN_THROWS();
     }
-    if (!o->ctl || o->ctl->st) {
-        zend_throw_error(NULL, "%s is already constructed", cls);
+}
+
+PHP_METHOD(SlateHoldButton, __construct)
+{
+    zval *x, *y;
+    zend_string *text, *icon = NULL;
+    zend_object *variant = NULL, *size = NULL, *shape = NULL;
+    zend_long w = 0, hold_ms = 1000;
+    ZEND_PARSE_PARAMETERS_START(3, 9)
+        Z_PARAM_NUMBER(x)
+        Z_PARAM_NUMBER(y)
+        Z_PARAM_STR(text)
+        Z_PARAM_OPTIONAL
+        Z_PARAM_OBJ_OF_CLASS(variant, sl_variant_ce)
+        Z_PARAM_OBJ_OF_CLASS(size, sl_size_ce)
+        Z_PARAM_LONG(w)
+        Z_PARAM_OBJ_OF_CLASS(shape, sl_shape_ce)
+        Z_PARAM_STR_OR_NULL(icon)
+        Z_PARAM_LONG(hold_ms)
+    ZEND_PARSE_PARAMETERS_END();
+    if (!button_construct(Z_OBJ_P(ZEND_THIS), x, y, text, variant, size, w, shape, icon,
+                          hold_ms < 0 ? 0 : hold_ms)) {
         RETURN_THROWS();
     }
-    if (w < 0 || w > 32767) {
-        zend_value_error("%s::$w must be between 0 and 32767", cls);
-        RETURN_THROWS();
+}
+
+PHP_METHOD(SlateHoldButton, onConfirm)
+{
+    ZEND_PARSE_PARAMETERS_NONE();
+}
+
+PHP_METHOD(SlateHoldButton, confirmed)
+{
+    zval *fn = NULL;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+        Z_PARAM_OBJECT_OF_CLASS_OR_NULL(fn, zend_ce_closure)
+    ZEND_PARSE_PARAMETERS_END();
+    sl_obj_t *o = sl_obj(Z_OBJ_P(ZEND_THIS));
+    if (o->ctl) {
+        zval old;
+        ZVAL_COPY_VALUE(&old, &o->ctl->cb2);
+        if (fn) {
+            ZVAL_COPY(&o->ctl->cb2, fn);
+        } else {
+            ZVAL_UNDEF(&o->ctl->cb2);
+        }
+        zval_ptr_dtor(&old);   /* after: it may be running */
     }
-    if (icon && !sl_image_icon_ok(cls, "icon", icon)) {
-        RETURN_THROWS();
-    }
-    obj->handlers->write_property(obj, s_x_name, x, NULL);
-    if (!EG(exception)) {
-        obj->handlers->write_property(obj, s_y_name, y, NULL);
-    }
-    if (EG(exception)) {
-        RETURN_THROWS();
-    }
-    zval *slot = OBJ_PROP(obj, s_off_text);
-    zval_ptr_dtor(slot);
-    ZVAL_STR_COPY(slot, text);
-    slot = OBJ_PROP(obj, s_off_variant);
-    zval_ptr_dtor(slot);
-    ZVAL_OBJ_COPY(slot, variant ? variant : zend_enum_get_case_cstr(sl_variant_ce, "Secondary"));
-    slate_image_t *im = icon ? sl_image_acquire(icon) : NULL;
-    if (icon && !im) {
-        RETURN_THROWS();
-    }
-    button_t *b = ecalloc(1, sizeof *b);
-    zval zv;
-    ZVAL_OBJ(&zv, size ? size : zend_enum_get_case_cstr(sl_size_ce, "Medium"));
-    b->size = (uint8_t)sl_size_of(&zv);
-    ZVAL_OBJ(&zv, shape ? shape : zend_enum_get_case_cstr(sl_shape_ce, "Rounded"));
-    b->shape = (uint8_t)sl_enum_case(&zv, shape_names, 2);
-    b->wgiven = (int)w;
-    b->icon = im;
-    b->ic = -1;
-    o->ctl->st = b;
-    b->bg = sl_part_add(o, SLATE_EL_ROUNDRECT, -1);
-    if (im) {
-        b->ic = sl_part_add(o, SLATE_EL_IMAGE, -1);
-    }
-    b->lb = sl_part_add(o, SLATE_EL_TEXT, -1);
-    if (EG(exception) || !apply(o, false, false, false)) {   /* the layout (not realized: nothing is sent) */
-        RETURN_THROWS();
-    }
+    RETURN_OBJ_COPY(&o->std);
 }
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_button_ctor, 0, 0, 3)
@@ -362,6 +603,33 @@ ZEND_END_ARG_INFO()
 static const zend_function_entry button_methods[] = {
     PHP_ME(SlateButton, __construct, arginfo_button_ctor, ZEND_ACC_PUBLIC)
     ZEND_MALIAS(SlateControl, pressed, builtinPressed, arginfo_button_pressed, ZEND_ACC_PROTECTED)
+    PHP_FE_END
+};
+
+ZEND_BEGIN_ARG_INFO_EX(arginfo_hold_ctor, 0, 0, 3)
+    ZEND_ARG_TYPE_MASK(0, x, MAY_BE_LONG | MAY_BE_DOUBLE, NULL)
+    ZEND_ARG_TYPE_MASK(0, y, MAY_BE_LONG | MAY_BE_DOUBLE, NULL)
+    ZEND_ARG_TYPE_INFO(0, text, IS_STRING, 0)
+    ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, variant, Baremetal\\Slate\\Variant, 0,
+                                         "\\Baremetal\\Slate\\Variant::Danger")
+    ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, size, Baremetal\\Slate\\Size, 0, "\\Baremetal\\Slate\\Size::Medium")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, w, IS_LONG, 0, "0")
+    ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, shape, Baremetal\\Slate\\Shape, 0, "\\Baremetal\\Slate\\Shape::Rounded")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, icon, IS_STRING, 1, "null")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, holdMs, IS_LONG, 0, "1000")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_hold_confirm, 0, 0, IS_VOID, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_hold_confirmed, 0, 1, IS_STATIC, 0)
+    ZEND_ARG_OBJ_INFO(0, fn, Closure, 1)
+ZEND_END_ARG_INFO()
+
+static const zend_function_entry hold_methods[] = {
+    PHP_ME(SlateHoldButton, __construct, arginfo_hold_ctor, ZEND_ACC_PUBLIC)
+    PHP_ME(SlateHoldButton, onConfirm, arginfo_hold_confirm, ZEND_ACC_PUBLIC)
+    PHP_ME(SlateHoldButton, confirmed, arginfo_hold_confirmed, ZEND_ACC_PUBLIC)
     PHP_FE_END
 };
 
@@ -393,6 +661,18 @@ void sl_button_register(void)
     s_off_fill = declare(sl_button_ce, "fill", (zend_type)ZEND_TYPE_INIT_CODE(IS_LONG, 1, 0), true);
     s_off_color = declare(sl_button_ce, "color", (zend_type)ZEND_TYPE_INIT_CODE(IS_LONG, 1, 0), true);
     sl_ctl_class(sl_button_ce, SL_BUTTON, &button_ops);
+
+    INIT_NS_CLASS_ENTRY(ce, "Baremetal\\Slate", "HoldButton", hold_methods);
+    sl_hold_button_ce = zend_register_internal_class_ex(&ce, sl_button_ce);   /* not final: an app may extend it */
+    sl_hold_button_ce->ce_flags |= ZEND_ACC_NOT_SERIALIZABLE;
+    /* Element's $holdMs redeclared with the default of the constructor: its range is php_slate_elements.c's */
+    zval dv;
+    ZVAL_LONG(&dv, 1000);
+    zend_property_info *pi = zend_declare_typed_property(
+        sl_hold_button_ce, zend_string_init_interned("holdMs", sizeof("holdMs") - 1, 1), &dv, ZEND_ACC_PUBLIC, NULL,
+        (zend_type)ZEND_TYPE_INIT_CODE(IS_LONG, 0, 0));
+    s_off_hold_ms = pi->offset;
+    sl_ctl_class(sl_hold_button_ce, SL_HOLD_BUTTON, &hold_ops);
 }
 
 #endif

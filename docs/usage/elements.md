@@ -117,7 +117,7 @@ is no limit. Extended fonts of 2 and 4 bits per pixel are drawn anti-aliased. An
 
 ## Group
 
-<!-- @method name="Group::__construct(int|float $x = 0, int|float $y = 0, int|float $w = 0, int|float $h = 0, float $opacity = 1.0, bool $clip = false, bool $cache = false, int $blur = 0, ?Shadow $shadow = null)" -->
+<!-- @method name="Group::__construct(int|float $x = 0, int|float $y = 0, int|float $w = 0, int|float $h = 0, float $opacity = 1.0, bool $clip = false, bool $cache = false, int $blur = 0, ?Shadow $shadow = null, int|bool $opaque = false)" -->
 
 Its children are placed relative to (`$x`, `$y`). `add(Element ...$e): static` puts children on top,
 `remove(Element ...$e): static` takes them out.
@@ -129,6 +129,7 @@ Its children are placed relative to (`$x`, `$y`). `add(Element ...$e): static` p
 | `$cache` | Keep the group as an image and redraw it only when something inside changes (see [Performance](./performance.md)). |
 | `$blur` | Blur of the whole group in pixels, 0 to 765 (see [Effects and build options](./effects-and-options.md)). |
 | `$shadow` | A drop shadow of the group's content, or `null`. |
+| `$opaque` | Your promise that the content covers the box (0, 0, w, h) with opaque pixels: `true` for the whole box, an `int` from 0 to 254 for the box without its corners of that radius (as a `RoundRect`'s), `false` (the default) for no promise. Slate cannot see it inside a group drawn from a cache; with it, what is under the group is not drawn, and a `Scroll` copies the group when it moves (see [Performance](./performance.md#opaque-groups)). It counts while the group is drawn from its cache (`$cache`, or a `$shadow`), at `$opacity` 1 and without `$blur`. A group that breaks it shows, there, what was under it in an earlier frame. Another value: `\ValueError` `Baremetal\Slate\Group::$opaque must be a bool or a corner radius between 0 and 254`. |
 
 An element is in one group at a time; a group cannot contain itself or one of its parents
 (`\LogicException`).

@@ -169,6 +169,11 @@ typedef enum {
                                  or blur) it is not composed apart: each of its elements is drawn with its own opacity
                                  times the group's, as an item of its own (compose.h); overlapping elements show
                                  through one another, and none of them hides what is under it */
+    SLATE_PROP_OPAQUE,        /* NUM: GROUP; < 0: nothing said (the default); r >= 0: the group's content covers its
+                                 box (0, 0, w, h) with opaque pixels, except corners of radius r (rounded to whole
+                                 pixels, at most 254): the compositor hides what is under that interior when the group
+                                 is drawn from its cache, and a scroll's move copies it (engine.c). The app's promise:
+                                 a group that breaks it shows what was under it wrongly */
 } slate_prop_t;
 
 typedef enum {
@@ -267,6 +272,7 @@ typedef struct {
     slate_shadow_t shadow;
     int16_t blur;
     bool flat;                  /* SLATE_PROP_FLAT (in the padding after blur: the group stays 40 bytes on the board) */
+    uint8_t opq;                /* SLATE_PROP_OPAQUE: 0 none, r + 1 (the same padding) */
     uint32_t touch_n;           /* touchables in its subtree, itself included (see "Touch" above) */
     slate_scroll_el_t *scroll;  /* NULL: not a scroll */
 } slate_group_t;
@@ -305,6 +311,10 @@ struct slate_el {
     bool anim : 1;                       /* the engine's: e may have tweens or ease settings (engine.c); a hint,
                                             nothing here reads it */
     bool touchable : 1;                  /* TOUCHABLE */
+    bool stepped : 1;                    /* the engine's: e's tweens all have steps (slate_tween_set_fps), so it
+                                            changes only now and then: the compositor keeps it in its underlay and
+                                            draws again only its area there when it steps (compose.c); cleared
+                                            when its last tween ends or stops and by a write from PHP */
     uint8_t hit_pad;                     /* HIT_PAD, 0..SLATE_HIT_PAD_MAX px */
     union {
         slate_group_t g;

@@ -11,6 +11,7 @@
 #define F_DONE 0x02u
 #define F_YOYO 0x04u
 #define F_START_NEXT_SAMPLE 0x08u   /* chained after a tween already done: starts at its first sample */
+#define F_SAMPLED 0x10u             /* a sample took its values */
 
 struct slate_tween {
     int64_t start_us;         /* the start (before the delay), moved by every pause */
@@ -22,6 +23,7 @@ struct slate_tween {
     uint8_t ease;
     uint8_t n;
     uint8_t flags;
+    uint8_t fps;              /* 0: every sample; else the values step at most fps times a second */
     slate_tween_prop_t props[];
 };
 
@@ -74,6 +76,12 @@ float slate_ease(slate_ease_t e, float t)
     }
     case SLATE_EASE_OUT_BOUNCE:
         return out_bounce(t);
+    case SLATE_EASE_IN_SINE:
+        return 1.0f - cosf(t * 1.57079632679490f);
+    case SLATE_EASE_OUT_SINE:
+        return sinf(t * 1.57079632679490f);
+    case SLATE_EASE_IN_OUT_SINE:
+        return 0.5f - 0.5f * cosf(t * 3.14159265358979f);
     case SLATE_EASE_OUT_ELASTIC: {
         const float c4 = 2.0f * 3.14159265358979f / 3.0f;
         return exp2f(-10.0f * t) * sinf((t * 10.0f - 0.75f) * c4) + 1.0f;
@@ -94,7 +102,7 @@ size_t slate_tween_size(int n)
 static slate_tween_t *make(const slate_tween_prop_t *props, int n, int ms, slate_ease_t ease, int delay_ms,
                            int repeat, bool yoyo)
 {
-    if (n < 0 || n > PROPS_MAX || (n > 0 && !props) || ms < 1 || delay_ms < 0 || repeat < -1 ||
+    if (n < 0 || n > PROPS_MAX || (n > 0 && !props) || ms < 1 || delay_ms == INT32_MIN || repeat < -1 ||
         (unsigned)ease >= SLATE_EASE_COUNT) {
         return NULL;
     }
@@ -137,6 +145,16 @@ slate_tween_t *slate_tween_new_chained(const slate_tween_prop_t *props, int n, i
     return make(props, n, ms, ease, delay_ms, repeat, yoyo);
 }
 
+void slate_tween_set_fps(slate_tween_t *t, int fps)
+{
+    t->fps = (uint8_t)(fps < 0 ? 0 : fps > 255 ? 255 : fps);
+}
+
+int slate_tween_fps(const slate_tween_t *t)
+{
+    return t->fps;
+}
+
 void slate_tween_free(slate_tween_t *t)
 {
     slate_scene_mem_free(t);
@@ -152,10 +170,12 @@ static int64_t span_us(const slate_tween_t *t)
     }
     int64_t run = (int64_t)t->ms * 1000;
     int64_t runs = (int64_t)t->repeat + 1;
-    if (runs > (INT64_MAX - (int64_t)t->delay_ms * 1000) / run) {
+    int64_t delay = (int64_t)t->delay_ms * 1000;
+    if (runs > (INT64_MAX - (delay > 0 ? delay : 0)) / run) {
         return INT64_MAX;
     }
-    return (int64_t)t->delay_ms * 1000 + runs * run;
+    int64_t span = delay + runs * run;
+    return span > 0 ? span : 0;   /* a negative delay past all the runs: done at once */
 }
 
 static int64_t end_of(const slate_tween_t *t)
@@ -173,6 +193,27 @@ int64_t slate_tween_end_us(const slate_tween_t *t)
         return INT64_MAX;
     }
     return end_of(t);
+}
+
+int64_t slate_tween_next_change_us(const slate_tween_t *t, int64_t now_us)
+{
+    if (!slate_tween_active(t)) {
+        return INT64_MAX;
+    }
+    if (!(t->flags & F_STARTED)) {
+        return now_us;   /* F_START_NEXT_SAMPLE: it starts at its first sample */
+    }
+    if (!(t->flags & F_SAMPLED)) {
+        return t->start_us;   /* its first values (a negative delay: already into its run) */
+    }
+    if (!t->fps) {
+        return now_us;
+    }
+    int64_t step = 1000000 / t->fps;
+    int64_t elapsed = now_us > t->start_us ? now_us - t->start_us : 0;
+    int64_t next = t->start_us + (elapsed / step + 1) * step;
+    int64_t end = end_of(t);
+    return end < next ? end : next;
 }
 
 static void start_at(slate_tween_t *t, int64_t start_us)
@@ -228,6 +269,7 @@ bool slate_tween_sample(slate_tween_t *t, int64_t now_us, slate_tween_prop_t *ou
         t->flags &= (uint8_t)~F_START_NEXT_SAMPLE;
         start_at(t, now_us);
     }
+    t->flags |= F_SAMPLED;
     *n = t->n;
     int64_t now = t->paused_at != NOT_PAUSED ? t->paused_at : now_us;
     int64_t span = span_us(t);
@@ -246,6 +288,10 @@ bool slate_tween_sample(slate_tween_t *t, int64_t now_us, slate_tween_prop_t *ou
         return true;
     }
 
+    if (t->fps) {   /* stepped: the time taken down to the grid of 1/fps s from the start */
+        int64_t step = 1000000 / t->fps;
+        elapsed -= elapsed % step;
+    }
     int64_t run = (int64_t)t->ms * 1000;
     int64_t in = elapsed - (int64_t)t->delay_ms * 1000;
     float p = 0.0f;

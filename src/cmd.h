@@ -73,11 +73,12 @@ typedef struct {
     uint32_t after;        /* the tween it starts after (its exact end), the values that one left as `from`; 0, or a
                               tween that is gone: it starts at once */
     int32_t ms;            /* one run, >= 1 */
-    int32_t delay_ms;      /* before the first run, >= 0 */
+    int32_t delay_ms;      /* before the first run; negative: started that far into its runs */
     int32_t repeat;        /* runs after the first; -1: always (never done) */
     uint8_t ease;          /* slate_ease_t */
     bool yoyo;             /* the odd runs go back */
     uint8_t n;             /* properties, 1..SLATE_TWEEN_PROPS_MAX */
+    uint8_t fps;           /* 0: the values change at every frame; else at most fps times a second (tween.h, Steps) */
     slate_tween_prop_t props[SLATE_TWEEN_PROPS_MAX];   /* prop, type (NUM or COLOR, as slate_el_anim_get gives it)
                                                           and `to`; `from` is ignored (the element's value) */
 } slate_tween_spec_t;

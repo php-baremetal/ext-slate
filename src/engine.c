@@ -27,6 +27,7 @@ enum { CTL_FAILED = 0x534C0A01, CTL_READY, CTL_JOINED };
 #define ID_EMPTY 0u
 #define ID_GONE UINT32_MAX     /* a deleted slot of the id table */
 #define MAP_MIN 64
+#define BLIT_MAX 16            /* rectangles of scroll moves copied per frame */
 #define MIN_ROWS 8             /* band rows are halved down to this when buf_alloc refuses */
 #define SECOND_US 1000000
 #define WAIT_SLICE_MS 100      /* a wait for a band buffer re-checks its flag this often */
@@ -83,6 +84,13 @@ typedef struct sc {
     bool moving;                   /* as published */
     bool hidden;                   /* not shown: its clock stands still */
     bool removed;                  /* its element had a REMOVE in the batches being applied */
+    slate_rect_t mv;               /* frames2 with carry: a move of the drawn position not framed yet, the screen area
+                                      it changes (empty: none); frame() copies it from the frame shown or composes it */
+    int fx, fy;                    /* frames2: the drawn position (whole px) in the frame shown, when fvalid */
+    bool fvalid;
+    float dbg_x, dbg_y, dbg_v;     /* slate-debug: the position drawn by the last frame, the speed then */
+    int64_t dbg_t;                 /*   that frame's start (0: none in this motion) */
+    bool dbg_has_v;
 } sc_t;
 typedef struct { uint32_t id; int16_t x, y; } sce_t;   /* a scroll end */
 /* The ease settings of an element (engine task only). */
@@ -107,6 +115,8 @@ struct slate_engine {
     int w, h;
     bool has_te;
     display_scan_t scan;           /* has_te and a known scan order: the bands race the scan (beam.h) */
+    bool frames2;                  /* the driver keeps two frames (display_band_ops_t::frames 2): every frame ends
+                                      with ops->present(), no racing */
     uint32_t period_us;            /* no-TE pacing and the frame budget */
     bm_hal_queue_t *wake, *freed, *ctl;
     bm_hal_lock_t *lock;           /* st, last_scene_us */
@@ -167,6 +177,20 @@ struct slate_engine {
     uint32_t bg_argb;              /* its background */
     char scene_name[48];
     slate_dirty_t dirty;
+    /* frames2 only (NULL otherwise: one block of internal RAM taken at start, 2 x ~516 bytes and 1 KB more with
+       carry, freed by release) */
+    slate_dirty_t *prev_dirty;     /* the changes of the frame before (the hidden frame lacks them) */
+    slate_dirty_t *own;            /* the changes of the frame in progress (put back when it is not shown) */
+    uint32_t presents;             /* frames handed to ops->present() */
+    bool drop;                     /* frames2: an op of the frame in progress failed: no more regions, no present */
+    bool drop_region;              /*   and the region in progress is not sent (its begin failed, or it came after) */
+    slate_rect_t *carry_r;         /* frames2 with carry: the rectangles the frame in progress copies (CARRY_MAX, in the
+                                      block of prev_dirty), sent before its first region */
+    int carry_n;                   /*   how many are still to send */
+    bool carry_skip;               /*   a copy was refused (transient): the next frame composes prev_dirty instead */
+    int mv_n;                      /* scrolls with a move not framed yet (sc_t::mv) */
+    struct { slate_rect_t r; int dx, dy; } blit[BLIT_MAX];   /* the scroll moves the frame copies (frame()) */
+    int blit_n;                    /*   still to send, with the carries */
     bool scene_dirty;              /* the dirty set holds a change of the scene (not only the FPS counter) */
     int64_t last_frame_us;         /* start of the last frame (no-TE pacing) */
     uint32_t wait_acc_us;          /* blocked on the panel during the frame in progress */
@@ -194,8 +218,10 @@ struct slate_engine {
     ez_t *ezs;                     /* the ease settings */
     uint32_t tw_live;              /* tweens not dead */
     int tw_run;                    /* tweens that need frames (running, shown) */
+    int tw_smooth;                 /* those of them without steps (fps 0): they change at every frame */
     bool tw_check;                 /* the scene's shape changed: tw_sync() after the batches */
     int64_t tw_last_us;            /* the time of the last tick (ticks never go back) */
+    int64_t tw_tick_us;            /* the time of the last tw_tick (not moved by tw_sync): tw_next_step counts from it */
     fin_t *fin;                    /* the tweens done in the tick in progress */
     uint32_t fin_n, fin_cap;
     bool fin_woke;                 /* a done went to the queue directly (no room in fin) and found it empty */
@@ -234,7 +260,7 @@ struct slate_engine {
     slate_debug_t dbg;
     slate_el_t *ovl, *ovl_bg, *ovl_text;
     int ovl_fps;
-    char dbg_line[200];            /* the statistics line still to print ("" none) */
+    char dbg_line[320];            /* the statistics line still to print ("" none) */
     uint8_t dbg_nocache;           /* 1: a cached scroll was composed directly, its line still to print; 2: printed
                                       (once per engine) */
     uint8_t dbg_hitnomem;          /* 1: a hit table was refused memory, its line still to print; 2: printed (once
@@ -347,20 +373,31 @@ static bool probe_fits(size_t n)
     return p != NULL;
 }
 
-/* Default cache budget: half of the largest external block found, at most SLATE_CACHE_BUDGET_MAX; 0 without
-   external RAM (the probe never takes internal RAM). The largest power of two that fits (from
-   2 * SLATE_CACHE_BUDGET_MAX down), then the sixteenths above it: within 1/16 of the block, not the power of two
-   below it (1 008 KB free gave 256 KB, short of a 360 x 360 underlay). */
-static size_t probe_budget(void)
+size_t slate_cache_budget_cap(int w, int h)
 {
-    for (size_t n = 2 * (size_t)SLATE_CACHE_BUDGET_MAX; n >= 16384; n /= 2) {
+    size_t underlay = (size_t)(w > 0 ? w : 0) * (size_t)(h > 0 ? h : 0) * 2;
+    return 2 * underlay > SLATE_CACHE_BUDGET_MAX ? 2 * underlay : SLATE_CACHE_BUDGET_MAX;
+}
+
+/* Default cache budget: half of the largest external block found, at most cap (slate_cache_budget_cap()); 0 without
+   external RAM (the probe never takes internal RAM). The largest power of two that fits (from 2 * cap down, cap
+   itself first when it is not a power of two), then the sixteenths above it: within 1/16 of the block, not the power
+   of two below it (1 008 KB free gave 256 KB, short of a 360 x 360 underlay). */
+static size_t probe_budget(size_t cap)
+{
+    if (probe_fits(2 * cap)) {
+        return cap;
+    }
+    size_t top = 1;
+    while (top * 2 < 2 * cap) {
+        top *= 2;   /* the largest power of two below 2 * cap */
+    }
+    for (size_t n = top; n >= 16384; n /= 2) {
         if (probe_fits(n)) {
-            if (n < 2 * (size_t)SLATE_CACHE_BUDGET_MAX) {
-                for (size_t k = 15; k > 0; k--) {
-                    size_t size = n + n / 16 * k;
-                    if (probe_fits(size)) {
-                        return size / 2;
-                    }
+            for (size_t k = 15; k > 0; k--) {
+                size_t size = n + n / 16 * k;
+                if (size < 2 * cap && probe_fits(size)) {   /* (2 * cap fits not: tried first) */
+                    return size / 2;
                 }
             }
             return n / 2;
@@ -633,6 +670,112 @@ static void beam_wait(slate_engine_t *e, slate_rect_t region, int y0, int rows, 
     }
 }
 
+/* frames2 with the driver's carry (display_band_ops_t::carry): the hidden frame lacks the changes of the frame
+   before (prev_dirty); the parts of them this frame does not compose again are copied from the frame shown instead of
+   composed. Not after a whole frame (the start, a redraw: both frames get it composed) nor when the pieces would be
+   too many. carry_plan() picks them (false: none, the frame composes prev_dirty as without carry); carry_send()
+   sends them just before the frame's first region, so the first band is composed while the driver waits for its
+   switch. A copy refused for a while (a transient error) drops the frame as a refused band does, and counts as a
+   refused push (SLATE_REFUSED_FRAMES); the next frame composes those changes instead of copying them (carry_skip),
+   so a driver that keeps refusing its copies still gets every other frame presented. One refused for good stops
+   the engine. */
+#define CARRY_MAX 64   /* rectangles of prev_dirty minus the frame's changes; past it the frame composes them all */
+
+/* r[0..n) minus cut, in place (at most max rectangles): the count, or -1 past max. */
+static int rects_minus(slate_rect_t *r, int n, slate_rect_t cut, int max)
+{
+    for (int k = 0; k < n;) {
+        slate_rect_t a = r[k];
+        slate_rect_t c = slate_rect_and(a, cut);
+        if (slate_rect_empty(c)) {
+            k++;
+            continue;
+        }
+        slate_rect_t piece[4] = {
+            { a.x0, a.y0, a.x1, c.y0 }, { a.x0, c.y1, a.x1, a.y1 },
+            { a.x0, c.y0, c.x0, c.y1 }, { c.x1, c.y0, a.x1, c.y1 },
+        };
+        r[k] = r[--n];
+        for (int i = 0; i < 4; i++) {
+            if (!slate_rect_empty(piece[i])) {
+                if (n == max) {
+                    return -1;
+                }
+                r[n++] = piece[i];   /* after k: looked at again, they miss the cut */
+            }
+        }
+    }
+    return n;
+}
+
+static bool carry_plan(slate_engine_t *e)
+{
+    const slate_dirty_t *p = e->prev_dirty;
+    e->carry_n = 0;
+    if (!e->ops->carry || p->n == 0 || failed(e) ||
+        (p->n == 1 && p->r[0].x0 == 0 && p->r[0].y0 == 0 && p->r[0].x1 == e->w && p->r[0].y1 == e->h)) {
+        return false;
+    }
+    int n = slate_dirty_sub(p, &e->dirty, e->carry_r, CARRY_MAX);
+    for (int b = 0; b < e->blit_n && n >= 0; b++) {
+        n = rects_minus(e->carry_r, n, e->blit[b].r, CARRY_MAX);   /* the scroll moves copied: not carried */
+    }
+    if (n < 0) {
+        return false;
+    }
+    e->carry_n = n;
+    return true;
+}
+
+static void carry_send(slate_engine_t *e)
+{
+    int nb = e->blit_n, n = nb + e->carry_n;
+    e->carry_n = e->blit_n = 0;
+    if (n == 0 || failed(e) || e->drop) {
+        return;
+    }
+    int64_t t = now_us();
+    uint64_t px = 0, bpx = 0;
+    int i = 0;
+    for (; i < n; i++) {
+        bool blit = i < nb;   /* the scroll moves first, then the carries */
+        slate_rect_t r = blit ? e->blit[i].r : e->carry_r[i - nb];
+        int dx = blit ? e->blit[i].dx : 0, dy = blit ? e->blit[i].dy : 0;
+        bm_err_t err = e->ops->carry(e->panel, r.x0, r.y0, r.x1, r.y1, dx, dy);
+        if (err == BM_OK && blit) {
+            bpx += (uint64_t)(r.x1 - r.x0) * (uint64_t)(r.y1 - r.y0);
+            continue;
+        }
+        if (err == BM_OK) {
+            px += (uint64_t)(r.x1 - r.x0) * (uint64_t)(r.y1 - r.y0);
+            continue;
+        }
+        if (err == BM_ERR_INVALID_STATE) {
+            refused(e, err);   /* the panel failed for good (display_band.h) */
+        } else {
+            e->push_errors++;
+            e->frame_refused++;   /* a panel that refuses everything still ends in refused() */
+            e->last_err = err;
+            e->drop = e->drop_region = true;   /* never presented without it: the next frame composes it instead */
+            e->carry_skip = true;
+        }
+        break;
+    }
+    uint32_t us = (uint32_t)(now_us() - t);
+    e->wait_acc_us += us;   /* mostly the wait for the switch, which the first begin makes without carry */
+#if SLATE_DEBUG
+    if (i > nb) {
+        slate_debug_carry(&e->dbg, px, i - nb, us);
+    }
+    if (bpx > 0) {
+        slate_debug_blit(&e->dbg, bpx);
+    }
+#else
+    (void)px;
+    (void)bpx;
+#endif
+}
+
 /* Pushes the band in buffer i (rows [y0, y0 + rows) of region), opening the region before its first band, once the
    scan is out of its way when the frame races, and ends the region after its last band. */
 static void push_band(slate_engine_t *e, int i, slate_rect_t region, int y0, int rows, int64_t frame_te)
@@ -640,6 +783,22 @@ static void push_band(slate_engine_t *e, int i, slate_rect_t region, int y0, int
     const display_band_ops_t *ops = e->ops;
     if (failed(e) || e->lost[i]) {
         return;   /* the panel stopped answering: nothing more is sent */
+    }
+    if (e->carry_n > 0 || e->blit_n > 0) {
+        carry_send(e);   /* frames2: the copies of the frame go before its first region */
+        if (failed(e)) {
+            return;
+        }
+    }
+    if (e->drop) {
+        /* frames2: the frame will not be presented; the region in progress (a push failed) is finished, the ones
+           after it are not sent */
+        if (y0 == region.y0) {
+            e->drop_region = true;
+        }
+        if (e->drop_region) {
+            return;
+        }
     }
     int64_t t = now_us();
     if (y0 == region.y0) {
@@ -651,6 +810,15 @@ static void push_band(slate_engine_t *e, int i, slate_rect_t region, int y0, int
         if (err != BM_OK) {
             e->push_errors++;
             e->last_err = err;
+            if (e->frames2) {
+                /* the switch did not come in time (BM_ERR_TIMEOUT, a flash write) or another transient error: the
+                   frame is dropped whole, the next one draws its changes again (frame()); counted as a refusal, so
+                   a switch that never comes still ends in refused() */
+                e->frame_refused++;
+                e->drop = e->drop_region = true;
+                e->wait_acc_us += (uint32_t)(now_us() - t);
+                return;
+            }
         }
     }
     uint32_t bytes = (uint32_t)rows * (uint32_t)(region.x1 - region.x0) * 2;
@@ -670,13 +838,20 @@ static void push_band(slate_engine_t *e, int i, slate_rect_t region, int y0, int
             refused(e, err);   /* the panel failed for good (display_band.h) */
             return;
         }
-        slate_dirty_add(&e->retry, (slate_rect_t){ region.x0, y0, region.x1, y0 + rows }, e->w, e->h);
+        if (e->frames2) {
+            e->drop = true;   /* never presented part-sent: the next frame draws the frame's changes again */
+        } else {
+            slate_dirty_add(&e->retry, (slate_rect_t){ region.x0, y0, region.x1, y0 + rows }, e->w, e->h);
+        }
     } else {
         e->frame_ok++;
         e->ready_us = (e->ready_us > s->push_us ? e->ready_us : s->push_us) + slate_xfer_us(&e->xfer, bytes);
     }
     if (y0 + rows == region.y1 && ops->end(e->panel) != BM_OK) {
         e->push_errors++;
+        if (e->frames2) {
+            e->drop = true;
+        }
     }
     e->wait_acc_us += (uint32_t)(now_us() - t);   /* push blocks while the driver is full */
 }
@@ -746,10 +921,27 @@ static slate_dirty_t *dirty_for(slate_engine_t *e, const slate_el_t *el)
     return &e->dirty;
 }
 
+/* Something to frame: changes, or scroll moves kept apart (sc_t::mv). */
+static bool dirty_any(const slate_engine_t *e)
+{
+    return e->dirty.n > 0 || e->mv_n > 0;
+}
+
 static void dirty_all(slate_engine_t *e)
 {
     slate_dirty_add(&e->dirty, (slate_rect_t){ 0, 0, e->w, e->h }, e->w, e->h);
     e->scene_dirty = true;
+}
+
+/* True when a live tween without steps animates el (it changes at every frame: not `stepped`). */
+static bool tw_smooth(const slate_engine_t *e, const slate_el_t *el)
+{
+    for (const tw_t *c = e->tws; c; c = c->next) {
+        if (!c->dead && c->el == el && slate_tween_fps(c->t) == 0 && slate_tween_active(c->t)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* A tween's values into el: the scene counts as changed only when they dirtied pixels. What a tween moves without
@@ -823,13 +1015,13 @@ static void hit_sync(slate_engine_t *e)
             hit_stats(e, false, false);
         }
     }
-    if (e->scene_dirty && e->dirty.n == 0) {
+    if (e->scene_dirty && !dirty_any(e)) {
         /* the scene shown changed without a pixel (rows added outside a scroll's view, a scroll's limits or axis):
            no frame comes, the table follows now */
         e->scene_dirty = false;
         e->hit_due |= e->hit != NULL;
     }
-    if (!e->hit_due || !e->hit || e->tr.on || (e->dirty.n > 0 && !failed(e) && !load(&e->paused))) {
+    if (!e->hit_due || !e->hit || e->tr.on || (dirty_any(e) && !failed(e) && !load(&e->paused))) {
         return;
     }
     if (e->hit_retry_us && now_us() < e->hit_retry_us) {
@@ -1515,7 +1707,8 @@ static void tw_kill(slate_engine_t *e, tw_t *en, bool to_end)
     }
 }
 
-/* el still has tweens or ease settings (its anim flag). */
+/* el still has tweens or ease settings (its anim flag); without tweens it is no longer stepped (a later change from
+   PHP is an ordinary one). */
 static void anim_recheck(slate_engine_t *e, slate_el_t *el)
 {
     for (tw_t *o = e->tws; o; o = o->next) {
@@ -1523,6 +1716,7 @@ static void anim_recheck(slate_engine_t *e, slate_el_t *el)
             return;
         }
     }
+    el->stepped = false;
     el->anim = ez_find(e, el) != NULL;
 }
 
@@ -1551,11 +1745,14 @@ static void tw_sweep(slate_engine_t *e, const slate_el_t *gone)
 /* Counts the tweens that need frames, and publishes the tweens alive. */
 static void tw_count(slate_engine_t *e)
 {
-    int run = 0;
+    int run = 0, smooth = 0;
     for (tw_t *en = e->tws; en; en = en->next) {
-        run += !en->dead && !en->hidden && slate_tween_active(en->t);
+        bool r = !en->dead && !en->hidden && slate_tween_active(en->t);
+        run += r;
+        smooth += r && slate_tween_fps(en->t) == 0;
     }
     e->tw_run = run;
+    e->tw_smooth = smooth;
     bm_hal_lock_enter(e->lock);
     e->st.tweens_active = e->tw_live;
     bm_hal_lock_exit(e->lock);
@@ -1711,6 +1908,7 @@ static void tw_tick(slate_engine_t *e, int64_t now)
         now = e->tw_last_us;
     }
     e->tw_last_us = now;
+    e->tw_tick_us = now;
     bool wrote = false;
     for (tw_t *en = e->tws; en; en = en->next) {
         for (tw_t *c = en; c && !c->dead && !c->hidden;) {
@@ -1718,6 +1916,7 @@ static void tw_tick(slate_engine_t *e, int64_t now)
             int n;
             bool done = slate_tween_sample(c->t, now, v, &n);
             if (n > 0) {
+                c->el->stepped = slate_tween_fps(c->t) > 0 && !tw_smooth(e, c->el);
                 tw_write(e, c->el, v, n);
                 wrote = true;
             }
@@ -1769,6 +1968,32 @@ static int64_t tw_next_end(slate_engine_t *e)
         }
     }
     return end;
+}
+
+/* The first step after the last tw_tick (tw_tick_us) of the running tweens with steps (fps > 0), INT64_MAX: none.
+   Due when it is not after now. Not from tw_last_us: a tw_sync() applied in the wake-up of a due step moves it past
+   that step, which would then be skipped. */
+static int64_t tw_next_step(slate_engine_t *e)
+{
+    int64_t now = e->tw_tick_us;
+    int64_t next = INT64_MAX;
+    if (e->tw_run <= e->tw_smooth) {
+        return next;
+    }
+    for (tw_t *en = e->tws; en; en = en->next) {
+        if (!en->dead && !en->hidden && slate_tween_active(en->t) && slate_tween_fps(en->t) > 0) {
+            int64_t t = slate_tween_next_change_us(en->t, now);
+            next = t < next ? t : next;
+        }
+    }
+    return next;
+}
+
+/* Animations that change at every frame: tweens without steps, the transition, a scroll's motion. With only tweens
+   with steps running, the task sleeps until their next step instead of waking at every refresh. */
+static bool anim_frames(const slate_engine_t *e)
+{
+    return e->tw_smooth > 0 || e->tr.on || e->sc_run > 0;
 }
 
 /* The earliest end of an animation (a running tween, the transition), INT64_MAX: none. */
@@ -1851,6 +2076,7 @@ static bool apply_tween(slate_engine_t *e, const slate_cmd_t *c)
     if (!t) {
         return false;
     }
+    slate_tween_set_fps(t, s->fps);
     if (pred && !slate_tween_set_next(pred->t, t)) {
         slate_tween_free(t);
         return false;
@@ -1971,6 +2197,7 @@ static bool apply_set_anim(slate_engine_t *e, slate_el_t *el, const slate_cmd_t 
         }
     }
     tw_drop_prop(e, el, c->prop, NULL);
+    el->stepped = false;   /* a write from PHP: an ordinary change (a stepped tween still running sets it again) */
     return slate_el_set(el, c->prop, &c->v, dirty_for(e, el), e->w, e->h);
 }
 
@@ -1999,6 +2226,10 @@ static sc_t *sc_new(slate_engine_t *e, slate_el_t *el, uint32_t id)
 
 static void sc_drop(slate_engine_t *e, sc_t *sc)
 {
+    if (!slate_rect_empty(sc->mv)) {
+        slate_dirty_add(&e->dirty, sc->mv, e->w, e->h);   /* composed */
+        e->mv_n--;
+    }
     for (sc_t **pp = &e->scs; *pp; pp = &(*pp)->next) {
         if (*pp == sc) {
             *pp = sc->next;
@@ -2046,6 +2277,23 @@ static void sc_write(slate_engine_t *e, sc_t *sc)
     float x, y;
     slate_scroll_pos(&sc->el->u.g.scroll->phys, &x, &y);
     slate_dirty_t *d = dirty_for(e, sc->el);
+    if (d && e->carry_r) {
+        /* frames2 with carry: the area the move changes is kept apart; frame() copies it from where the frame shown
+           has it when it can (blit_plan), or composes it */
+        slate_dirty_t td;
+        td.n = 0;
+        slate_value_t v = slate_v_num(x);
+        slate_el_set(sc->el, SLATE_PROP_SCROLL_X, &v, &td, e->w, e->h);
+        v = slate_v_num(y);
+        slate_el_set(sc->el, SLATE_PROP_SCROLL_Y, &v, &td, e->w, e->h);
+        for (int i = 0; i < td.n; i++) {
+            if (slate_rect_empty(sc->mv)) {
+                e->mv_n++;
+            }
+            sc->mv = slate_rect_or(sc->mv, td.r[i]);
+        }
+        return;
+    }
     slate_value_t v = slate_v_num(x);
     slate_el_set(sc->el, SLATE_PROP_SCROLL_X, &v, d, e->w, e->h);
     v = slate_v_num(y);
@@ -2133,6 +2381,7 @@ static void sc_update(slate_engine_t *e, sc_t *sc, int64_t t)
 static bool sc_runs(const sc_t *sc, int64_t now)
 {
     return !sc->hidden && (sc_motion(&sc->el->u.g.scroll->phys) || sc->tween ||
+                           slate_scroll_resampling(&sc->el->u.g.scroll->phys) ||
                            (!sc->moving && sc->ind > 0 && sc_clock(sc, now) - sc->still >= SC_HOLD_US));
 }
 
@@ -2254,6 +2503,8 @@ static void sc_tick(slate_engine_t *e, int64_t now)
         int64_t t = sc_clock(sc, now);
         if (!sc->tween && sc_motion(&sc->el->u.g.scroll->phys)) {
             sc_step(e, sc, t);
+        } else if (!sc->tween && slate_scroll_drag_at(slate_el_scroll(sc->el), t)) {
+            sc_write(e, sc);   /* a drag, where the finger was at the frame's time (resampled) */
         }
         sc_update(e, sc, t);
     }
@@ -2351,6 +2602,7 @@ static bool apply_scroll(slate_engine_t *e, const slate_cmd_t *c)
             slate_scroll_t init;
             slate_scroll_init(&init, (slate_scroll_axis_t)s->axis, s->bounce, s->snap_x, s->snap_y);
             slate_scroll_snap_max(&init, s->snap_max);
+            slate_scroll_resample(&init, true);   /* drags drawn at the frames' times (scroll.h) */
             slate_value_t v = slate_v_scroll(&init);
             if (!slate_el_set(el, SLATE_PROP_SCROLL, &v, dirty_for(e, el), e->w, e->h)) {
                 return false;
@@ -2660,6 +2912,7 @@ static void apply_all(slate_engine_t *e, bool pulse)
                 if (el && el->anim) {
                     tw_drop_prop(e, el, SLATE_PROP_X, NULL);   /* the write stops the tweens on x and y */
                     tw_drop_prop(e, el, SLATE_PROP_Y, NULL);
+                    el->stepped = false;   /* an ordinary change */
                 }
                 if (el) {
                     hit_touch(e, el);
@@ -2799,32 +3052,74 @@ static void debug_tick(slate_engine_t *e)
     }
 }
 
-/* The lines kept by debug_tick() and the frame, once the frame (if any) has handed over its last band: the console
-   is slow and blocks, so it stays out of the frames and of their timings. */
+/* The console is slow and blocks (a 250-character line takes 22 ms on a 115200 baud UART): on the board the lines go
+   to a printer task below the engine's priority on its core, which writes them while the engine waits for its next
+   frame, so the engine never stalls on the console (a frame late every second while the counter shows). A line
+   that finds the printer's queue full (DBG_LINES) is written at once (so it comes before the lines still queued: a
+   debug console only). The printer and its queue are started once, by the first engine that writes a line (an
+   atomic once-flag: two engines starting together make one), and stay for the life of the firmware (3 KB of stack
+   and the queue: a debug build). On the host bench the lines are written at once (the cases read them in order). */
+#define DBG_LINES 8
+typedef struct { char s[sizeof ((slate_engine_t *)0)->dbg_line + 1]; } dbg_msg_t;
+
+#if defined(ESP_PLATFORM)
+static bm_hal_queue_t *s_dbg_q;
+static int s_dbg_state;   /* 0: not started, 2: being started, 1: running, -1: could not start (lines written at
+                             once) */
+
+static void dbg_printer(void *arg)
+{
+    (void)arg;
+    dbg_msg_t m;
+    for (;;) {
+        if (bm_hal_queue_receive(s_dbg_q, &m, UINT32_MAX)) {
+            fputs(m.s, stdout);
+            fflush(stdout);
+        }
+    }
+}
+#endif
+
+/* One line to the console, without waiting for it on the board. Engine task. */
+static void dbg_out(const char *line)
+{
+    dbg_msg_t m;
+    snprintf(m.s, sizeof m.s, "%s\n", line);
+#if defined(ESP_PLATFORM)
+    int st = 0;
+    if (__atomic_compare_exchange_n(&s_dbg_state, &st, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        s_dbg_q = bm_hal_queue_create(DBG_LINES, sizeof m);
+        st = s_dbg_q && bm_hal_task_start(dbg_printer, NULL, "slate-log", 3072, SLATE_ENGINE_PRIORITY - 1,
+                                          SLATE_ENGINE_CORE) ? 1 : -1;
+        __atomic_store_n(&s_dbg_state, st, __ATOMIC_RELEASE);   /* the queue is published before the state */
+    }
+    if (st == 1 && bm_hal_queue_send(s_dbg_q, &m, 0)) {
+        return;
+    }
+#endif
+    fputs(m.s, stdout);
+    fflush(stdout);
+}
+
+/* The lines kept by debug_tick() and the frame, once the frame (if any) has handed over its last band, so that they
+   stay out of the frames and of their timings. */
 static void debug_print(slate_engine_t *e)
 {
     char over[96];
-    bool any = e->dbg_line[0] != '\0';
-    if (any) {
-        printf("%s\n", e->dbg_line);
+    if (e->dbg_line[0] != '\0') {
+        dbg_out(e->dbg_line);
         e->dbg_line[0] = '\0';
     }
     if (slate_debug_over(&e->dbg, over, sizeof over)) {
-        printf("%s\n", over);
-        any = true;
+        dbg_out(over);
     }
     if (e->dbg_nocache == 1) {
         e->dbg_nocache = 2;
-        printf("slate: a cached Scroll's content does not fit the cache: it is composed directly\n");
-        any = true;
+        dbg_out("slate: a cached Scroll's content does not fit the cache: it is composed directly");
     }
     if (e->dbg_hitnomem == 1) {
         e->dbg_hitnomem = 2;
-        printf("slate: no memory for the touch table: touches use the previous one\n");
-        any = true;
-    }
-    if (any) {
-        fflush(stdout);
+        dbg_out("slate: no memory for the touch table: touches use the previous one");
     }
 }
 #endif
@@ -2864,20 +3159,446 @@ static bool races(slate_engine_t *e, int64_t t0, uint32_t *period)
     return end + SLATE_BEAM_MARGIN_US < (int64_t)*period;
 }
 
+/* frames2: the bands of the frame make a whole frame; the driver shows it from the panel's next frame. Its time
+   counts as waiting (the next begin is the one that waits for the switch). false: not presented, the frame stays
+   hidden (a transient error, BM_ERR_TIMEOUT: the next present shows it) or the panel failed for good. */
+static bool present_frame(slate_engine_t *e)
+{
+    int64_t t = now_us();
+    bm_err_t err = e->ops->present(e->panel);
+    e->wait_acc_us += (uint32_t)(now_us() - t);
+    if (err == BM_ERR_INVALID_STATE) {
+        refused(e, err);   /* the panel failed for good (display_band.h) */
+        return false;
+    }
+    if (err != BM_OK) {
+        e->push_errors++;
+        e->last_err = err;
+        return false;
+    }
+    e->presents++;
+    return true;
+}
+
+/* ---- scroll moves copied (frames2 with carry) ----
+   A scroll whose content moved by whole pixels since the frame shown is copied from where that frame shows it
+   (display_band_ops_t::carry with an offset) and only the strip it uncovers is composed, when the copy gives the same
+   pixels: the frame shown has the scroll whole at a known position (fvalid), the scroll and every group around it
+   are opaque (opacity 1, no shadow or blur: a translucent one lets what is under show through the content), the
+   view is all the move changes (no shadow, blur or cache around it widens it, no bars) and nothing else changes in the view. Where what is under the
+   view is one colour (the scene's background, or opaque solid round rectangles that cover the view) and nothing is
+   drawn over it, the content over that background shifts as a whole. An element drawn over the view, or one under it
+   that is not one colour over the whole view (a pattern, an image), is a hole (at most BLIT_HOLES of each): neither the
+   pixels at its box nor those whose source is at its box are copied, they are composed; except, for what is under,
+   where the content is opaque (the interiors of opaque elements among the scroll's children and their children: the
+   same content point covers what is under it at both ends). Otherwise the view is composed, as without carry. */
+enum { UNDER_CLEAR, UNDER_COVER, UNDER_MIXED };
+
+/* What el paints of the view v: nothing, one opaque colour over all of it, or something else. */
+static int under_kind(const slate_el_t *el, slate_rect_t v)
+{
+    if (!el->visible || el->alpha == 0) {
+        return UNDER_CLEAR;
+    }
+    slate_rect_t b = slate_el_bbox(el);
+    if (slate_rect_empty(slate_rect_and(b, v))) {
+        return UNDER_CLEAR;
+    }
+    if (el->kind == SLATE_EL_ROUNDRECT) {
+        const slate_shape_t *sh = &el->u.shape;
+        if (el->alpha != 255 || sh->fill.grad || (sh->fill.argb >> 24) != 0xFF ||
+            (sh->border > 0 && (sh->border_argb >> 24) != 0)) {
+            return UNDER_MIXED;
+        }
+        float ox, oy;
+        slate_el_parent_origin(el, &ox, &oy);
+        float r = sh->r + 1.0f;   /* the corners left out: the cross inside covers */
+        slate_rect_t in = { (int)ceilf(ox + el->x + r), (int)ceilf(oy + el->y + 1.0f),
+                            (int)floorf(ox + el->x + sh->w - r), (int)floorf(oy + el->y + sh->h - 1.0f) };
+        slate_rect_t in2 = { (int)ceilf(ox + el->x + 1.0f), (int)ceilf(oy + el->y + r),
+                             (int)floorf(ox + el->x + sh->w - 1.0f), (int)floorf(oy + el->y + sh->h - r) };
+        return slate_rect_contains(in, v) || slate_rect_contains(in2, v) ? UNDER_COVER : UNDER_MIXED;
+    }
+    if (el->kind == SLATE_EL_GROUP && !el->u.g.scroll && el->alpha == 255 && !slate_el_has_shadow(el) &&
+        slate_el_blur(el) == 0) {
+        int k = UNDER_CLEAR;
+        for (const slate_el_t *c = el->u.g.first; c; c = c->next) {
+            int ck = under_kind(c, v);
+            k = ck == UNDER_CLEAR ? k : ck;
+        }
+        if (k == UNDER_COVER && slate_el_clips(el)) {
+            float px, py;
+            slate_el_parent_origin(el, &px, &py);
+            k = slate_rect_contains(slate_el_clip_rect(el, px, py), v) ? k : UNDER_MIXED;
+        }
+        return k;
+    }
+    return UNDER_MIXED;
+}
+
+#define BLIT_DEPTH 64
+#define BLIT_HOLES 4
+#define BLIT_OPAQUE 8
+
+typedef struct {
+    slate_rect_t under[BLIT_HOLES], over[BLIT_HOLES], opq[BLIT_OPAQUE];
+    int nu, no, nq;
+} blit_geo_t;
+
+/* The opaque interiors of the content of scroll el in the view v (screen, at the drawn position): its children, and
+   the children of a plain or cached group among them; the largest BLIT_OPAQUE. */
+static void blit_opaque(const slate_el_t *el, slate_rect_t v, blit_geo_t *g)
+{
+    for (const slate_el_t *c = el->u.g.first; c; c = c->next) {
+        float cox, coy;
+        slate_el_parent_origin(c, &cox, &coy);
+        bool group = c->kind == SLATE_EL_GROUP && !c->u.g.scroll && c->visible && c->alpha == 255 &&
+                     !slate_el_has_shadow(c) && slate_el_blur(c) == 0 &&
+                     slate_rect_empty(slate_compose_opaque_rect(c, cox, coy));   /* a group that says it is opaque:
+                                                                                      itself */
+        for (const slate_el_t *k = group ? c->u.g.first : c; k; k = k->next) {
+            float ox, oy;
+            slate_el_parent_origin(k, &ox, &oy);
+            slate_rect_t r = slate_rect_and(slate_compose_opaque_rect(k, ox, oy), v);
+            if (group && slate_el_clips(c)) {
+                float px, py;
+                slate_el_parent_origin(c, &px, &py);
+                r = slate_rect_and(r, slate_el_clip_rect(c, px, py));
+            }
+            if (slate_rect_empty(r)) {
+                continue;
+            }
+            long ar = (long)(r.x1 - r.x0) * (r.y1 - r.y0);
+            int at = g->nq < BLIT_OPAQUE ? g->nq++ : -1;
+            if (at < 0) {   /* full: replace the smallest when this one is larger */
+                int m = 0;
+                for (int i = 1; i < BLIT_OPAQUE; i++) {
+                    long a = (long)(g->opq[i].x1 - g->opq[i].x0) * (g->opq[i].y1 - g->opq[i].y0);
+                    long b = (long)(g->opq[m].x1 - g->opq[m].x0) * (g->opq[m].y1 - g->opq[m].y0);
+                    m = a < b ? i : m;
+                }
+                long am = (long)(g->opq[m].x1 - g->opq[m].x0) * (g->opq[m].y1 - g->opq[m].y0);
+                at = ar > am ? m : -1;
+            }
+            if (at >= 0) {
+                g->opq[at] = r;
+            }
+            if (!group) {
+                break;
+            }
+        }
+    }
+}
+
+/* The view of sc on screen when the move can be copied (see above), else empty; what is under and over it that is
+   not one colour, and the content's opaque interiors, into g. */
+static slate_rect_t blit_view(slate_engine_t *e, const sc_t *sc, blit_geo_t *g)
+{
+    g->nu = g->no = g->nq = 0;
+    static const slate_rect_t none = { 0, 0, 0, 0 };
+    const slate_el_t *el = sc->el;
+    if (!sc->fvalid || sc->hidden || sc->tween || sc->ind > 0 || e->tr.on || slate_el_has_shadow(el) ||
+        slate_el_blur(el) > 0) {
+        return none;
+    }
+    float ox, oy;
+    slate_el_parent_origin(el, &ox, &oy);
+    slate_rect_t v = slate_rect_and(slate_el_clip_rect(el, ox, oy), (slate_rect_t){ 0, 0, e->w, e->h });
+    const slate_el_t *chain[BLIT_DEPTH];
+    int depth = 0;
+    for (const slate_el_t *a = el; a; a = a->parent) {
+        if (depth == BLIT_DEPTH || a->alpha != 255 ||
+            (a != el && (slate_el_has_shadow(a) || slate_el_blur(a) > 0))) {
+            return none;   /* the scroll or a group around it translucent (or with an effect): what is under the
+                              content shows through it everywhere, nothing is the same at both ends */
+        }
+        chain[depth++] = a;
+        if (a != el && slate_el_clips(a)) {
+            float px, py;
+            slate_el_parent_origin(a, &px, &py);
+            v = slate_rect_and(v, slate_el_clip_rect(a, px, py));
+        }
+    }
+    if (chain[depth - 1] != e->screen || slate_rect_empty(v) || !slate_rect_contains(v, sc->mv)) {
+        return none;   /* not on the screen, or the move changes more than the view (an effect, a cache around it) */
+    }
+    for (int i = 0; i < e->dirty.n; i++) {
+        if (!slate_rect_empty(slate_rect_and(e->dirty.r[i], v))) {
+            return none;   /* something else changes in the view */
+        }
+    }
+    /* from the screen down to the scroll: what is drawn under the view in order (a cover hides what is before it),
+       then what is drawn over it */
+    for (int d = depth - 1; d > 0; d--) {
+        const slate_el_t *p = chain[d], *c = chain[d - 1];
+        bool above = false;
+        for (const slate_el_t *s = p->u.g.first; s; s = s->next) {
+            if (s == c) {
+                above = true;
+                continue;
+            }
+            int k = under_kind(s, v);
+            if (k == UNDER_CLEAR) {
+                continue;
+            }
+            if (!above && k == UNDER_COVER) {
+                g->nu = 0;      /* what was under it does not show */
+                continue;
+            }
+            slate_rect_t h = slate_rect_and(slate_el_bbox(s), v);
+            if (above ? g->no == BLIT_HOLES : g->nu == BLIT_HOLES) {
+                return none;
+            }
+            if (above) {
+                g->over[g->no++] = h;
+            } else {
+                g->under[g->nu++] = h;
+            }
+        }
+    }
+    if (g->nu > 0) {
+        blit_opaque(el, v, g);   /* where the content is opaque, what is under it does not show */
+    }
+    return v;
+}
+
+/* r with its columns made even inward (out: grow), as the bands'. */
+static slate_rect_t even_cols(slate_rect_t r, int w, bool out)
+{
+    if (out) {
+        r.x0 &= ~1;
+        r.x1 = r.x1 >= w ? r.x1 : (r.x1 + 1) & ~1;
+    } else {
+        r.x0 = (r.x0 + 1) & ~1;
+        r.x1 = r.x1 >= w ? r.x1 : r.x1 & ~1;
+    }
+    return r;
+}
+
+static slate_rect_t shifted(slate_rect_t r, int dx, int dy)
+{
+    return (slate_rect_t){ r.x0 - dx, r.y0 - dy, r.x1 - dx, r.y1 - dy };
+}
+
+/* The copies planned keep out of the final dirty set (display_band_ops_t::carry: a frame's copies never overlap its
+   bands): a scroll composed after an earlier one was planned, or a merge in the dirty set, may have come over the
+   earlier copies. They are cut by it; past BLIT_MAX pieces every copy of the frame is composed instead. */
+static void blit_cut(slate_engine_t *e)
+{
+    bool meet = false;
+    for (int b = 0; b < e->blit_n && !meet; b++) {
+        for (int i = 0; i < e->dirty.n && !meet; i++) {
+            meet = !slate_rect_empty(slate_rect_and(e->blit[b].r, e->dirty.r[i]));
+        }
+    }
+    if (!meet) {
+        return;
+    }
+    slate_rect_t r[BLIT_MAX], src[BLIT_MAX];
+    int sdx[BLIT_MAX], sdy[BLIT_MAX];
+    int n = 0, out = 0, nb = e->blit_n;
+    for (int b = 0; b < nb; b++) {   /* the copies as planned (written over below; the fallback composes them) */
+        src[b] = e->blit[b].r;
+        sdx[b] = e->blit[b].dx;
+        sdy[b] = e->blit[b].dy;
+    }
+    for (int b = 0; b < nb && n >= 0; b++) {
+        r[0] = src[b];
+        n = 1;
+        for (int i = 0; i < e->dirty.n && n > 0; i++) {
+            n = rects_minus(r, n, e->dirty.r[i], BLIT_MAX - out);
+        }
+        for (int i = 0; i < n; i++, out++) {
+            e->blit[out].r = r[i];
+            e->blit[out].dx = sdx[b];
+            e->blit[out].dy = sdy[b];
+        }
+    }
+    if (n < 0) {
+        for (int b = 0; b < nb; b++) {
+            slate_dirty_add(&e->dirty, src[b], e->w, e->h);   /* composed (the moves' copies, whole) */
+        }
+        out = 0;
+    }
+    e->blit_n = out;
+}
+
+/* frames2 with carry, at the start of a frame: each scroll move is planned as a copy (e->blit, what it does not copy
+   into the dirty set) or goes into the dirty set whole. The copy: the view where the content was shown dx, dy
+   further on, where what is under is one colour at both ends or the content is opaque, away from what is over the
+   view (at both ends). */
+static void blit_plan(slate_engine_t *e)
+{
+    e->blit_n = 0;
+    if (e->mv_n == 0) {
+        return;
+    }
+    for (sc_t *sc = e->scs; sc; sc = sc->next) {
+        if (slate_rect_empty(sc->mv)) {
+            continue;
+        }
+        slate_rect_t mv = sc->mv;
+        sc->mv = (slate_rect_t){ 0, 0, 0, 0 };
+        e->mv_n--;
+        blit_geo_t g = { .nu = 0 };
+        slate_rect_t v = e->blit_n < BLIT_MAX && !failed(e) ? blit_view(e, sc, &g) : (slate_rect_t){ 0, 0, 0, 0 };
+        int px, py;
+        slate_el_scroll_px(sc->el, &px, &py);
+        int dx = px - sc->fx, dy = py - sc->fy;   /* the frame shown has this content dx, dy further on */
+        slate_rect_t c = { v.x0 > v.x0 - dx ? v.x0 : v.x0 - dx, v.y0 > v.y0 - dy ? v.y0 : v.y0 - dy,
+                           v.x1 < v.x1 - dx ? v.x1 : v.x1 - dx, v.y1 < v.y1 - dy ? v.y1 : v.y1 - dy };
+        c = even_cols(c, e->w, false);
+        for (int b = 0; b < e->blit_n && !slate_rect_empty(v); b++) {
+            if (!slate_rect_empty(slate_rect_and(e->blit[b].r, v))) {
+                v = (slate_rect_t){ 0, 0, 0, 0 };   /* two scrolls in one view: composed */
+            }
+        }
+        if (slate_rect_empty(v) || slate_rect_empty(c)) {
+            slate_dirty_add(&e->dirty, mv, e->w, e->h);   /* composed */
+            continue;
+        }
+        int room = BLIT_MAX - e->blit_n;
+        slate_rect_t cp[BLIT_MAX];
+        cp[0] = c;
+        int ncp = 1;
+        /* one colour under: away from what is under that is not (at both ends) */
+        for (int i = 0; i < g.nu && ncp >= 0; i++) {
+            ncp = rects_minus(cp, ncp, even_cols(g.under[i], e->w, true), room);
+            ncp = ncp < 0 ? ncp : rects_minus(cp, ncp, even_cols(shifted(g.under[i], dx, dy), e->w, true), room);
+        }
+        /* and where the content is opaque (the same content point at both ends) */
+        for (int i = 0; i < g.nq && ncp >= 0; i++) {
+            slate_rect_t q[BLIT_MAX];
+            q[0] = even_cols(slate_rect_and(g.opq[i], c), e->w, false);
+            int nq = slate_rect_empty(q[0]) ? 0 : 1;
+            for (int j = 0; j < ncp && nq > 0; j++) {
+                nq = rects_minus(q, nq, cp[j], BLIT_MAX);
+            }
+            if (nq < 0 || ncp + nq > room) {
+                break;   /* no room: that interior is composed */
+            }
+            for (int j = 0; j < nq; j++) {
+                cp[ncp++] = q[j];
+            }
+        }
+        /* away from what is over the view (at both ends) */
+        for (int i = 0; i < g.no && ncp >= 0; i++) {
+            ncp = rects_minus(cp, ncp, even_cols(g.over[i], e->w, true), room);
+            ncp = ncp < 0 ? ncp : rects_minus(cp, ncp, even_cols(shifted(g.over[i], dx, dy), e->w, true), room);
+        }
+        slate_rect_t rest[BLIT_MAX * 4];
+        rest[0] = v;
+        int n = 1;
+        for (int i = 0; i < ncp && n >= 0; i++) {
+            n = rects_minus(rest, n, cp[i], BLIT_MAX * 4);
+        }
+        if (ncp <= 0 || n < 0) {
+            slate_dirty_add(&e->dirty, mv, e->w, e->h);   /* too many pieces, or nothing left to copy: composed */
+            continue;
+        }
+        for (int i = 0; i < n; i++) {
+            slate_dirty_add(&e->dirty, rest[i], e->w, e->h);   /* what is not copied: composed */
+        }
+        for (int i = 0; i < e->dirty.n && ncp > 0; i++) {
+            ncp = rects_minus(cp, ncp, e->dirty.r[i], room);   /* the dirty set merged pieces: copies keep out */
+        }
+        if (ncp < 0) {
+            slate_dirty_add(&e->dirty, mv, e->w, e->h);
+            continue;
+        }
+        for (int i = 0; i < ncp; i++) {
+            e->blit[e->blit_n].r = cp[i];
+            e->blit[e->blit_n].dx = dx;
+            e->blit[e->blit_n].dy = dy;
+            e->blit_n++;
+        }
+    }
+    blit_cut(e);
+}
+
+/* After a frame was shown: where each scroll is in it. */
+static void blit_shown(slate_engine_t *e)
+{
+    for (sc_t *sc = e->scs; sc; sc = sc->next) {
+        sc->fvalid = !sc->hidden && shown(e, sc->el);
+        slate_el_scroll_px(sc->el, &sc->fx, &sc->fy);
+    }
+}
+
+#if SLATE_DEBUG
+/* slate-debug: the steps of the scrolls drawn by the frame that started at t0 (slate_debug_scroll). A scroll that did
+   not move for 100 ms starts a new motion. */
+static void sc_debug(slate_engine_t *e, int64_t t0)
+{
+    for (sc_t *sc = e->scs; sc; sc = sc->next) {
+        const slate_scroll_el_t *r = sc->el->u.g.scroll;
+        if (sc->hidden || !r) {
+            continue;
+        }
+        float x = roundf(r->sx), y = roundf(r->sy);   /* as drawn */
+        if (sc->dbg_t && t0 - sc->dbg_t > 100000) {
+            sc->dbg_t = 0;
+            sc->dbg_has_v = false;
+        }
+        if (sc->dbg_t && (x != sc->dbg_x || y != sc->dbg_y) && t0 > sc->dbg_t) {
+            float dt = (float)(t0 - sc->dbg_t);
+            float v = sqrtf((x - sc->dbg_x) * (x - sc->dbg_x) + (y - sc->dbg_y) * (y - sc->dbg_y)) * 1000.0f / dt;
+            slate_debug_scroll(&e->dbg, v, sc->dbg_has_v ? fabsf(v - sc->dbg_v) : -1.0f, (uint32_t)dt);
+            sc->dbg_v = v;
+            sc->dbg_has_v = true;
+            sc->dbg_t = t0;
+        } else if (!sc->dbg_t || x != sc->dbg_x || y != sc->dbg_y) {
+            sc->dbg_t = t0;
+        }
+        sc->dbg_x = x;
+        sc->dbg_y = y;
+    }
+}
+#endif
+
 static void frame(slate_engine_t *e)
 {
     bool scene = e->scene_dirty;
-    int rects = e->dirty.n;
     int64_t t0 = now_us();
-    uint32_t period;
-    e->race = races(e, t0, &period);
     e->wait_acc_us = 0;
+    if (e->frames2) {
+        blit_plan(e);
+        *e->own = e->dirty;   /* this frame's own changes: the next frame draws them again */
+        for (int b = 0; b < e->blit_n; b++) {
+            slate_dirty_add(e->own, e->blit[b].r, e->w, e->h);   /* and the scroll moves copied */
+        }
+        e->drop = e->drop_region = false;
+        bool skip = e->carry_skip;   /* the copies of the frame before were refused: composed this time */
+        e->carry_skip = false;
+        if (skip || !carry_plan(e)) {
+            e->carry_n = 0;
+            for (int b = 0; b < e->blit_n; b++) {
+                slate_dirty_add(&e->dirty, e->blit[b].r, e->w, e->h);   /* no copies this frame: composed */
+            }
+            e->blit_n = 0;
+            for (int i = 0; i < e->prev_dirty->n; i++) {
+                slate_dirty_add(&e->dirty, e->prev_dirty->r[i], e->w, e->h);   /* the hidden frame is one behind */
+            }
+        }
+    }
+    int rects = e->dirty.n;
+    uint32_t period;
+    e->race = races(e, now_us(), &period);
     e->frame_ok = e->frame_refused = 0;
     slate_stats_t st;
     slate_compose(e->screen, &e->dirty, &e->target, emit, e, &st);
     scratch_trim(e, st.scratch_want, now_us());
     if (e->held_n > 0) {
         release_held(e, e->held_n - 1);   /* the frame ends with its last band handed over */
+    }
+    if (st.aborted) {
+        e->carry_n = e->blit_n = 0;   /* not presented: the next frame plans its copies again */
+    } else if (e->carry_n > 0 || e->blit_n > 0) {
+        carry_send(e);   /* no region was sent */
+    }
+    bool shown = true;
+    if (e->frames2 && !st.aborted && !e->drop && !failed(e)) {
+        shown = present_frame(e);
     }
     int64_t t1 = now_us();
     e->last_frame_us = t0;
@@ -2886,15 +3607,30 @@ static void frame(slate_engine_t *e)
     } else if (e->frame_refused > 0 && ++e->refused_frames >= SLATE_REFUSED_FRAMES) {
         refused(e, e->last_err);   /* a panel that refuses everything, whatever the code */
     }
-    if (st.aborted) {
+    if (st.aborted || (e->frames2 && e->drop)) {
+        if (e->frames2) {
+            e->dirty = *e->own;   /* the hidden frame still lacks prev_dirty, which the next frame adds again */
+        }
         bm_hal_lock_enter(e->lock);
         e->st.aborted++;
         e->st.last = st;
+        e->st.push_errors = e->push_errors;
         bm_hal_lock_exit(e->lock);
         return;   /* the dirty set stays: retried at the next pulse */
     }
     e->scene_dirty = false;
     e->drawn = true;
+    if (e->frames2) {
+        if (shown) {
+            *e->prev_dirty = *e->own;   /* the frame shown before is now the hidden one: it lacks this frame's changes */
+            blit_shown(e);
+        } else if (!failed(e)) {
+            /* present failed (transient): the frame stays hidden, the next frame draws its changes again (with
+               prev_dirty, still what the frame shown lacks) and presents */
+            e->dirty = *e->own;
+            e->scene_dirty = scene;
+        }
+    }
     if (scene && e->hit) {
         e->hit_due = true;   /* the table follows the frame composed (hit_sync, after it) */
         e->hit_retry_us = 0;
@@ -2924,6 +3660,7 @@ static void frame(slate_engine_t *e)
         e->prev_scene_us = t0;
 #if SLATE_DEBUG
         slate_debug_frame(&e->dbg, frame_us, frame_us - wait_us, wait_us, rects, &st, e->period_us, e->scene_name);
+        sc_debug(e, t0);
         if (st.scroll_nocache > 0 && e->dbg_nocache == 0) {
             e->dbg_nocache = 1;   /* printed by debug_print(), once */
         }
@@ -2939,6 +3676,7 @@ static void frame(slate_engine_t *e)
     e->st.scratch_bytes = e->scratch_bytes;
     e->st.push_errors = e->push_errors;
     e->st.beam_waits = e->beam_waits;
+    e->st.presents = e->presents;
     e->st.cache_bytes = e->cache_bytes;
     e->st.fps = e->fps;
     if (scene) {
@@ -2953,11 +3691,15 @@ static uint32_t sleep_ms(slate_engine_t *e)
     int64_t until = INT64_MAX;
     bool off = failed(e) || load(&e->paused);
     bool anim = e->tw_run > 0 || e->tr.on || e->sc_run > 0;
-    if ((e->dirty.n > 0 || anim) && !off) {
+    if ((dirty_any(e) || anim_frames(e)) && !off) {
         until = e->has_te ? e->dirty_since_us + (int64_t)SLATE_TE_FALLBACK_MS * 1000
                           : e->last_frame_us + e->period_us;
     } else if (anim) {
         until = anim_next_end(e);   /* no frames: the tweens and the transition end on time all the same (step) */
+        if (!off) {
+            int64_t s = tw_next_step(e);   /* only tweens with steps: woken at the next one */
+            until = s < until ? s : until;
+        }
     }
 #if SLATE_DEBUG
     if (slate_debug_due(&e->dbg) < until) {
@@ -2971,7 +3713,7 @@ static uint32_t sleep_ms(slate_engine_t *e)
         until = e->sc_wake;   /* a scroll's bars end their hold: their fade starts */
     }
     if (e->hit_retry_us && e->hit_due && e->hit_retry_us < until && !e->tr.on &&
-        !(e->dirty.n > 0 && !failed(e) && !load(&e->paused))) {
+        !(dirty_any(e) && !failed(e) && !load(&e->paused))) {
         /* a hit table refused memory: its next try, only when hit_sync can act then (no transition, no frame to
            come first: the end of a transition and a frame give their own wake-ups and clear the wait) */
         until = e->hit_retry_us;
@@ -2996,12 +3738,15 @@ static void step(slate_engine_t *e, bool pulse)
     if (e->scs && e->sc_wake <= now_us()) {
         sc_count(e, now_us() < e->tw_last_us ? e->tw_last_us : now_us());   /* a hold ended: those bars fade now */
     }
-    bool anim = e->tw_run > 0 || e->tr.on || e->sc_run > 0;
-    if ((e->dirty.n == 0 && !anim) || failed(e) || load(&e->paused)) {
+    bool anim = anim_frames(e);
+    if (!anim && e->tw_run > 0 && !failed(e) && !load(&e->paused) && tw_next_step(e) <= now_us()) {
+        anim_tick(e, now_us());   /* only tweens with steps: a step is due, its values make the frame's changes */
+    }
+    if ((!dirty_any(e) && !anim) || failed(e) || load(&e->paused)) {
         /* nothing to draw, the panel stopped answering or sleeps: no frame (the commands are still applied) */
         store(&e->want_vsync, 0);
         swap(&e->vsync_flag, 0);   /* a pulse that came meanwhile does not start the next frame */
-        if (anim && anim_next_end(e) <= now_us()) {
+        if ((e->tw_run > 0 || e->tr.on || e->sc_run > 0) && anim_next_end(e) <= now_us()) {
             anim_tick(e, now_us());   /* without frames: a tween, a transition still ends on time (its done) */
         }
         return;
@@ -3016,7 +3761,7 @@ static void step(slate_engine_t *e, bool pulse)
             if (anim) {
                 anim_tick(e, pulse ? pulse_us(e) : now_us());   /* the time of the pulse that starts the frame */
             }
-            if (e->dirty.n > 0) {
+            if (dirty_any(e)) {
                 if (!pulse) {
                     /* no pulse for a long while (the TE pin taken by another object, a panel asleep): frame anyway */
                     bm_hal_lock_enter(e->lock);
@@ -3032,7 +3777,7 @@ static void step(slate_engine_t *e, bool pulse)
         if (anim) {
             anim_tick(e, t);   /* the time the frame starts */
         }
-        if (e->dirty.n > 0) {
+        if (dirty_any(e)) {
             frame(e);
         } else {
             e->last_frame_us = t;   /* a tween waiting (delay): the next tick a period later */
@@ -3072,9 +3817,29 @@ static void run(slate_engine_t *e)
 
 /* ---- the task ---- */
 
+/* Whether a block of SLATE_SCRATCH_FLOOR bytes of internal RAM is free (taken, then given back at once). */
+static bool scratch_room(void)
+{
+    if (SLATE_SCRATCH_FLOOR == 0) {
+        return true;
+    }
+    void *room = bm_hal_alloc(SLATE_SCRATCH_FLOOR, BM_HAL_MEM_INTERNAL);
+    bm_hal_free(room);
+    return room != NULL;
+}
+
+/* A scratch block of n bytes of internal RAM, kept only when a block of SLATE_SCRATCH_FLOOR bytes of internal RAM is
+   still free beside it, else NULL: the scratch never takes the last internal RAM, which Wi-Fi and DMA need in bursts
+   (the WPA3-SAE handshake, an association). The floor is larger than the RTC heap of the ESP32-S3 (8 KB), so what it
+   leaves is DMA-capable RAM. */
 static void *ext_scratch(size_t n)
 {
-    return bm_hal_alloc(n, BM_HAL_MEM_INTERNAL);
+    void *p = bm_hal_alloc(n, BM_HAL_MEM_INTERNAL);
+    if (p && !scratch_room()) {
+        bm_hal_free(p);
+        return NULL;
+    }
+    return p;
 }
 
 /* The scratch a band of rows rows wants: 3 bytes a pixel of it (compose.h). */
@@ -3083,9 +3848,9 @@ static size_t scratch_want(const slate_engine_t *e, int rows)
     return (size_t)3 * (size_t)e->w * (size_t)rows;
 }
 
-/* The scratch on demand (compose.h, scratch_grow): n bytes when internal RAM has a block for them, else the
-   largest of n / 2, n / 4, ... above the scratch there is (the old one is freed first, and taken again when none
-   fits). A size
+/* The scratch on demand (compose.h, scratch_grow): n bytes when internal RAM has a block for them with the floor
+   left (ext_scratch), else the largest of n / 2, n / 4, ... above the scratch there is (the old one is freed first,
+   and taken again when none fits); none when the floor is not free once the old one is freed. A size
    that was refused is not asked for again within a second (the compositor asks before every group it composes
    offscreen). */
 static void *scratch_grow(void *ctx, size_t n, size_t *got)
@@ -3099,14 +3864,16 @@ static void *scratch_grow(void *ctx, size_t n, size_t *got)
         bm_hal_free(e->scratch);
         e->scratch = NULL;
         e->scratch_bytes = 0;
-        for (size_t m = n; m > had; m /= 2) {
+        /* without the floor free, no size can be kept: one try instead of one per size */
+        bool room = scratch_room();
+        for (size_t m = n; room && m > had; m /= 2) {
             e->scratch = ext_scratch(m);
             if (e->scratch) {
                 e->scratch_bytes = m;
                 break;
             }
         }
-        if (!e->scratch && had) {
+        if (!e->scratch && had && room) {
             e->scratch = ext_scratch(had);   /* in its own place again, as a rule */
             e->scratch_bytes = e->scratch ? had : 0;
         }
@@ -3186,7 +3953,7 @@ static bool setup(slate_engine_t *e)
     /* A block of the whole scratch is held while the bands are taken, then given back: the bands then go where the
        free memory is in smaller pieces, and one piece stays large enough for the scratch when a group asks for it
        (the heap's regions do not join, and a region is filled before the next is tried). */
-    void *hold = ext_scratch(scratch_want(e, rows));
+    void *hold = bm_hal_alloc(scratch_want(e, rows), BM_HAL_MEM_INTERNAL);   /* held for a moment: no floor */
     for (;;) {
         size_t bytes = (size_t)rows * (size_t)e->w * 2;
         e->buf[0] = ops->buf_alloc(e->panel, bytes);
@@ -3226,7 +3993,7 @@ static bool setup(slate_engine_t *e)
         .w = e->w, .h = e->h, .rows = rows, .ctx = e,
         .band_buf = band_buf, .wait_free = wait_free, .cache_alloc = cache_alloc, .cache_free = cache_free,
         .scratch = e->scratch, .scratch_bytes = e->scratch_bytes, .background = 0,
-        .scratch_grow = scratch_grow, .scratch_max = scratch_want(e, rows),
+        .scratch_grow = scratch_grow, .scratch_max = scratch_want(e, rows), .cpu_order = ops->cpu_order,
     };
     slate_compose_underlay(true);
 #if SLATE_DEBUG
@@ -3363,6 +4130,7 @@ static bool reclaim(void)
 
 static void release(slate_engine_t *e)
 {
+    bm_hal_free(e->prev_dirty);   /* own lives in the same block */
     bm_hal_free(e->dq);
     bm_hal_free(e->scq);
     slate_cmdbuf_free(e->cmds);
@@ -3378,6 +4146,7 @@ slate_engine_t *slate_engine_start(const display_band_ops_t *ops, void *panel, i
                                    bool has_te)
 {
     if (s_running || !ops || !ops->buf_alloc || !ops->buf_free || !ops->begin || !ops->push || !ops->end
+        || ops->frames > 2 || (ops->frames == 2) != (ops->present != NULL)
         || w <= 0 || h <= 0 || w > 32767 || h > 32767) {
         return NULL;
     }
@@ -3393,13 +4162,26 @@ slate_engine_t *slate_engine_start(const display_band_ops_t *ops, void *panel, i
     e->w = w;
     e->h = h;
     e->has_te = has_te;
-    e->scan = has_te ? ops->scan : DISPLAY_SCAN_UNKNOWN;
+    e->frames2 = ops->frames == 2;
+    e->scan = has_te && !e->frames2 ? ops->scan : DISPLAY_SCAN_UNKNOWN;   /* a double buffer is not raced */
     slate_xfer_init(&e->xfer);
     e->period_us = refresh_hz > 0 ? (uint32_t)(1e6f / refresh_hz + 0.5f) : 16000;
     e->tw_cb = s_tw_cb;
     e->tw_arg = s_tw_arg;
     e->slot[0] = (band_slot_t){ .e = e, .i = 0 };
     e->slot[1] = (band_slot_t){ .e = e, .i = 1 };
+    if (e->frames2) {
+        /* the dirty sets of the double buffer: only for such a panel (internal RAM is short where Wi-Fi runs) */
+        size_t carry = ops->carry ? CARRY_MAX * sizeof(slate_rect_t) : 0;
+        e->prev_dirty = bm_hal_alloc(2 * sizeof *e->prev_dirty + carry, BM_HAL_MEM_INTERNAL);
+        if (!e->prev_dirty) {
+            release(e);
+            return NULL;
+        }
+        memset(e->prev_dirty, 0, 2 * sizeof *e->prev_dirty + carry);
+        e->own = e->prev_dirty + 1;
+        e->carry_r = carry ? (slate_rect_t *)(e->own + 1) : NULL;
+    }
     e->wake = slate_queue_get();
     e->freed = slate_queue_get();
     e->ctl = slate_queue_get();
@@ -3410,7 +4192,7 @@ slate_engine_t *slate_engine_start(const display_band_ops_t *ops, void *panel, i
         release(e);
         return NULL;
     }
-    e->cache_budget = probe_budget();
+    e->cache_budget = probe_budget(slate_cache_budget_cap(w, h));
     e->st.cache_budget = e->cache_budget;
     e->last_frame_us = now_us() - e->period_us;
     e->prev_scene_us = INT64_MIN / 2;

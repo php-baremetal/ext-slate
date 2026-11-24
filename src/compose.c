@@ -93,6 +93,12 @@ typedef struct {
    of the items in z-order) draw it, kept in cache memory, valid where `valid` says (one bit per pair of columns,
    per row). */
 #define UNDER_QUIET 2   /* frames without a change before an item may join P */
+#define UNDER_STEPPED 16   /* stepped items P may hold (slate_el_t::stepped) */
+typedef struct {
+    slate_el_t *e;
+    uint32_t stamp;   /* its mod_sub when its area in the underlay was last given up */
+    slate_rect_t r;   /* its dirty rect then */
+} under_step_t;
 static struct {
     uint16_t *px;              /* w x h, NULL: none */
     uint32_t *valid;           /* h rows of vw words */
@@ -107,12 +113,25 @@ static struct {
     uint32_t root_self;        /* its mod_self when the underlay was refused */
     void (*free)(void *ctx, void *p);
     void *ctx;
+    /* P's stepped items: they join P whatever their age and stay in it when they change; a change gives up only their
+       old and new area in the underlay (under_frame), drawn again by the next frame that composes it */
+    under_step_t st[UNDER_STEPPED];
+    int ns;
+    uint32_t defs, steps, step_px;   /* P defined, stepped changes kept in P, the pixels given up for them
+                                        (slate_compose_under_stats) */
 } under;
 static const slate_target_t *alloc_t;   /* the target of the frame in progress (el_alloc) */
 static const slate_pair_t *s_pair;      /* the transition that runs (slate_pair_begin .. end), NULL: none */
 static bool under_enabled;
 
 void slate_compose_underlay(bool on) { under_enabled = on; }
+
+void slate_compose_under_stats(uint32_t *defs, uint32_t *steps, uint32_t *step_px)
+{
+    *defs = under.defs;
+    *steps = under.steps;
+    *step_px = under.step_px;
+}
 
 static void under_drop(void)
 {
@@ -421,10 +440,30 @@ static slate_rect_t opaque_rect(const slate_el_t *e, float pox, float poy)
         r = (slate_rect_t){ X, Y, X + e->u.image.sli->w, Y + e->u.image.sli->h };
         break;
     }
+    case SLATE_EL_GROUP: {   /* the app's word (SLATE_PROP_OPAQUE): its box but the corners of radius opq - 1 */
+        const slate_group_t *g = &e->u.g;
+        if (!(g->w > 0 && g->h > 0) || slate_el_blur(e) > 0 || !(e->cached || slate_el_has_shadow(e))) {
+            /* blurred: its edges are soft; not drawn from a cache: its children say what they cover */
+            return EMPTY;
+        }
+        r = (slate_rect_t){ iceil(x), iceil(y), ifloor(x + g->w), ifloor(y + g->h) };
+        float rad = fmn((float)(g->opq - 1), fmn(g->w, g->h) * 0.5f);
+        int k = rad > 0 ? iceil(rad) : 0;
+        if (k > 0) {
+            slate_rect_t a = { r.x0 + k, r.y0, r.x1 - k, r.y1 }, b = { r.x0, r.y0 + k, r.x1, r.y1 - k };
+            r = area(a) >= area(b) ? a : b;
+        }
+        break;
+    }
     default:
         return EMPTY;
     }
     return slate_rect_empty(r) ? EMPTY : r;
+}
+
+slate_rect_t slate_compose_opaque_rect(const slate_el_t *e, float pox, float poy)
+{
+    return e->visible && e->alpha == 255 ? opaque_rect(e, pox, poy) : EMPTY;
 }
 
 /* ---- drawing ---- */
@@ -1285,6 +1324,25 @@ static void under_mark(slate_rect_t r)
     }
 }
 
+/* Gives up the underlay over r (drawn again where a frame composes it). */
+static void under_unmark(slate_rect_t r)
+{
+    r = slate_rect_and(r, (slate_rect_t){ 0, 0, under.w, under.h });
+    if (slate_rect_empty(r)) {
+        return;
+    }
+    int b0 = r.x0 >> 1, b1 = (r.x1 + 1) >> 1;
+    for (int y = r.y0; y < r.y1; y++) {
+        uint32_t *row = under.valid + (size_t)y * under.vw;
+        for (int b = b0; b < b1;) {
+            int w = b >> 5, o = b & 31, n = imin(32 - o, b1 - b);
+            row[w] &= ~((n == 32 ? 0xFFFFFFFFu : ((1u << n) - 1u)) << o);
+            b += n;
+        }
+    }
+    under.step_px += (uint32_t)((r.x1 - r.x0) * (r.y1 - r.y0));
+}
+
 /* Items that may stay in the underlay: their pixels depend only on the scene (no cache or scratch behind them). */
 static bool under_ok(const slate_el_t *e)
 {
@@ -1314,6 +1372,7 @@ typedef struct {
     int k, limit;
     uint32_t sig;
     bool worth;
+    int ns;            /* stepped items taken (define) */
 } uwalk_t;
 
 static bool stamp_ok(const uwalk_t *w, uint32_t stamp)
@@ -1322,14 +1381,55 @@ static bool stamp_ok(const uwalk_t *w, uint32_t stamp)
     return w->quiet ? now - stamp > UNDER_QUIET : (int32_t)(stamp - w->mark) < 0;
 }
 
+/* A stepped item, changed lately or not: it may be in P all the same. Defining P: it joins (noted with its area when
+   the flags are set) while there is room, whatever its age (past the room, a quiet one joins as any item). Checking P: it stays when it is one of P's stepped items; when it changed
+   since it was noted, its old and new area in the underlay are given up. */
+static bool under_stepped(uwalk_t *w, slate_el_t *e)
+{
+    if (!e->stepped) {
+        return false;
+    }
+    if (w->quiet) {
+        if (w->ns == UNDER_STEPPED) {
+            return false;
+        }
+        if (w->set) {
+            under.st[w->ns] = (under_step_t){ e, e->mod_sub, slate_el_dirty_rect(e) };
+        }
+        w->ns++;
+        return true;
+    }
+    for (int i = 0; i < under.ns; i++) {
+        under_step_t *s = &under.st[i];
+        if (s->e != e) {
+            continue;
+        }
+        if (s->stamp != e->mod_sub) {
+            slate_rect_t r = slate_el_dirty_rect(e);
+            under_unmark(s->r);
+            if (memcmp(&r, &s->r, sizeof r) != 0) {
+                under_unmark(r);
+            }
+            s->stamp = e->mod_sub;
+            s->r = r;
+            under.steps++;
+        }
+        return true;
+    }
+    return false;
+}
+
 /* Walks the items under e in z-order (plain groups flattened, as collect() does) while they qualify; false once one
    does not (the prefix ends there). */
 static bool under_walk(uwalk_t *w, slate_el_t *e)
 {
-    if (!stamp_ok(w, e->mod_self) || (e->kind == SLATE_EL_GROUP && e->u.g.scroll && e->u.g.scroll->ind)) {
+    if (e->kind == SLATE_EL_GROUP && e->u.g.scroll && e->u.g.scroll->ind) {
         return false;   /* (a scroll's bars are an item of their own, never in the underlay) */
     }
     if (e->kind == SLATE_EL_GROUP && !offscreen(e)) {
+        if (!stamp_ok(w, e->mod_self)) {
+            return false;
+        }
         for (slate_el_t *k = e->u.g.first; k; k = k->next) {
             if (!under_walk(w, k)) {
                 return false;
@@ -1337,7 +1437,9 @@ static bool under_walk(uwalk_t *w, slate_el_t *e)
         }
         return true;
     }
-    if (w->k == w->limit || !stamp_ok(w, e->mod_sub) || !under_ok(e)) {
+    /* a stepped item is looked at first, whatever its age: one quiet when P is defined (it steps rarely) is noted all
+       the same, or its next step would end P */
+    if (w->k == w->limit || !under_ok(e) || !((e->stepped && under_stepped(w, e)) || stamp_ok(w, e->mod_sub))) {
         return false;
     }
     w->k++;
@@ -1372,7 +1474,7 @@ static void under_frame(cx_t *cx, slate_el_t *root)
         under.refused = false;   /* another scene: the underlay may take memory again */
     }
     if (under.on) {
-        uwalk_t w = { under.t0, false, false, 0, under.k, 2166136261u, false };
+        uwalk_t w = { under.t0, false, false, 0, under.k, 2166136261u, false, 0 };
         under_walk(&w, root);
         if (w.k == under.k && w.sig == under.sig && under.px && under.w == t->w && under.h == t->h &&
             under.bg == t->background && root == under.root) {
@@ -1384,7 +1486,7 @@ static void under_frame(cx_t *cx, slate_el_t *root)
     if (under.refused) {
         return;
     }
-    uwalk_t w = { 0, true, false, 0, 1 << 30, 2166136261u, false };
+    uwalk_t w = { 0, true, false, 0, 1 << 30, 2166136261u, false, 0 };
     under_walk(&w, root);
     if (w.k == 0 || !w.worth) {
         return;
@@ -1407,8 +1509,10 @@ static void under_frame(cx_t *cx, slate_el_t *root)
     under.valid = (uint32_t *)((uint8_t *)under.px + pxb);
     memset(under.valid, 0, (size_t)t->h * vw * 4);
     under_clear_flags(root);
-    w = (uwalk_t){ 0, true, true, 0, 1 << 30, 2166136261u, false };
+    w = (uwalk_t){ 0, true, true, 0, 1 << 30, 2166136261u, false, 0 };
     under_walk(&w, root);
+    under.ns = w.ns;
+    under.defs++;
     under.k = w.k;
     under.sig = w.sig;
     under.t0 = slate_scene_clock();
@@ -1568,7 +1672,9 @@ void slate_compose(slate_el_t *root, slate_dirty_t *d, const slate_target_t *t, 
             cx.ar_top = 0;
             cx.it_n = 0;
             render(&cx, &band, root, pox, poy, (slate_rect_t){ R.x0, y, R.x1, y + n }, false, true);
-            slate_swap565_row(px, px, rw * n);
+            if (!t->cpu_order) {
+                slate_swap565_row(px, px, rw * n);
+            }
             emit(ctx, R, y, n, px);
             st->area += (uint32_t)(rw * n);
         }

@@ -6,18 +6,20 @@ see_also:
   - { href: './touch.md', meta: 'API' }
   - { href: './elements.md', meta: 'API' }
 prev: { label: 'Touch', href: './touch.md' }
-next: { label: 'Theme', href: './theme.md' }
+next: { label: 'Text input', href: './text-input.md' }
 ---
 
 # Controls
 
-A control is an element that the user works with or looks at: a button, a toggle, a slider, a choice, a row of
-settings, a dialog, a progress ring or bar, a spinner, a list of steps. For PHP it is
+A control is an element that the user works with or looks at: a button, a toggle, a slider, a stepper, a choice, a
+row of settings, a card, a dialog, a progress ring or bar, a spinner, a list of steps. For PHP it is
 **one object**: its parts (a background, a text, an icon) live in the compositor as elements without a PHP object
 each, so a screen of controls costs little memory and the compositor redraws only the part that changed. A control
 draws itself with the [theme](./theme.md), takes the touch as a whole (its area is the union of its parts) and goes
-in a scene, a group or a `Scroll` like any element. The `06-display/slate-controls` example shows them all on a
-360 x 360 round panel; what they cost is in [Performance](./performance.md#controls).
+in a scene, a group or a `Scroll` like any element. The `06-display/slate-controls` and
+`06-display/slate-controls-2` examples show them all on a 360 x 360 round panel; what they cost is in
+[Performance](./performance.md#controls). The field the user types
+into, `TextField`, has a page of its own: [Text input](./text-input.md).
 
 <!-- @code-block language="php" label="Buttons" -->
 ```php
@@ -117,6 +119,100 @@ $next->enabled = true;
 ```
 <!-- @endcode-block -->
 
+## HoldButton
+
+<!-- @method name="HoldButton::__construct(int|float $x, int|float $y, string $text, Variant $variant = Variant::Danger, Size $size = Size::Medium, int $w = 0, Shape $shape = Shape::Rounded, ?string $icon = null, int $holdMs = 1000)" -->
+
+A `Button` that acts only when it is held: for actions that must not happen by mistake (stop, delete, reset). It has
+the look, the sizes, the shapes, the icon and the pressed look of a `Button`; the default variant is `Danger`.
+
+- **The fill.** At the press a fill grows from the left edge across the button, linear, in `$holdMs` (200 to 10000
+  ms, default 1000). Its colour is the variant's at 35 %: `danger` for `Danger`, `accent` for `Primary` and
+  `Outline`, `text` for `Secondary` and `Ghost`. It is drawn above the background, below the icon and the text.
+- **The end.** When the fill gets to the right edge, `onConfirm()` runs, then the callback of `confirmed()` (an
+  exception in the first stops there). The button stays full for 200 ms, then the fill fades in 150 ms.
+- **Let go too soon.** A release before the end, a `Cancel`, the finger out of the button or `$enabled = false`
+  while it is held: the fill runs back to empty in 150 ms and nothing is notified. After the finger goes out the
+  fill stays empty until the next press.
+- **No tap.** A `Tap` of a `HoldButton` reaches neither `onTap()` nor the `Tap` callback of `on()`, so the
+  confirmation is its only action.
+
+The fill is the compositor's: while the button is held, PHP wakes only for the touch's `Hold` and for the
+confirmation. `$holdMs` is `Element::$holdMs` (with the range 200 to 10000 here), so the touch's `Hold` (`onHold()`,
+`on(TouchType::Hold, ...)`) also arrives around the confirmation; the order between `onHold()` and `onConfirm()` is
+not guaranteed.
+
+| Property / method | Type | Meaning |
+| --- | --- | --- |
+| `$holdMs` | `int` | How long to hold, 200 to 10000 ms; read at each press. |
+| `onConfirm()` | `void` | The hold got to the end; override it for the action (empty). |
+| `confirmed(?\Closure $fn)` | `static` | The callback of the confirmation, after `onConfirm()`; `null` removes it. |
+
+<!-- @code-block language="php" label="Hold to stop" -->
+```php
+use Baremetal\Slate\HoldButton;
+
+$stop = new HoldButton(40, 280, 'Hold to stop', w: 280, holdMs: 1500);
+$stop->confirmed(fn () => $pump->stop());
+$scene->add($stop);
+```
+<!-- @endcode-block -->
+
+## SlideButton
+
+<!-- @method name="SlideButton::__construct(int|float $x, int|float $y, int $w, string $label, bool $hint = true)" -->
+
+Slide to confirm: a pill `$w` x 64 (`$w` at least 160) with a round knob that the finger drags from the left end to
+the right one. For an action that starts something and must not happen by a stray touch (start a cycle, unlock).
+
+- **The look.** The track is `accent` at 8 % over `bg` with a 1 px border in `accent` at 40 %; the knob (56 px, 4 px
+  from the ends) is `accent` with a chevron in `bg` and, when the shadows effect is built, a glow in `accent` at
+  45 %. Behind the knob the track fills in `accent` at 25 %. The label (`accent`, the theme's `font`) and the two
+  chevrons ">>" after it (an 18 px icon, 6 px from the text) are centred together in the track right of x 40, and
+  fade as the knob moves over them.
+- **The gesture.** A press anywhere on the control never moves the knob: a tap does nothing. The knob then follows
+  the finger by as much as it moves (also when the press is on the track), between its two ends, so confirming takes
+  the finger across the knob's whole run. At the release the knob is where the last move left it.
+- **Released at 90 % or more.** The knob runs to the end in 120 ms; then `$done` is `true`, `onConfirm()` runs, then
+  the callback of `confirmed()` (an exception in the first stops there).
+- **Released before, or a `Cancel`.** The knob springs back in 250 ms (`OutBack`) and nothing is notified. A
+  `Cancel` comes when a `Scroll` takes the finger (a drag along its axis, past 8 px), when the control is hidden or
+  removed, with `$enabled = false`, at a `show()`. Inside a vertical `Scroll`, a horizontal slide stays the
+  button's and a vertical drag scrolls.
+- **Done.** While the knob runs to the end and while `$done` is `true`, the control takes no touch. `reset()` brings
+  the knob back in 250 ms and sets `$done` to `false`, without a notification.
+- **The hint.** With `$hint` (the default) the chevrons nudge: 8 px to the right and from half to full opacity, and
+  back, every 1.4 s (ease in-out). When the gradients effect is built, a shine runs under the label every 2.6 s (ease
+  in-out): a 60 px band in `accent`, 0 % → 25 % → 0 %, from under the knob to about 250 px into the track, where it
+  has faded out (the CSS "shimmer": translateX −120 % → 320 % of the band); on a short track it stops before the
+  rounded end. They are the compositor's: PHP does not wake for them. They wait while the control is hidden (as
+  every animation) and stop while `$done`; `$hint = false` hides them.
+
+| Property / method | Type | Meaning |
+| --- | --- | --- |
+| `$label` | `string` | The text right of the knob. |
+| `$hint` | `bool` | The chevrons and the shine band. |
+| `$done` | `bool` (readonly) | The knob got to the end; `false` again after `reset()`. |
+| `reset()` | `void` | The knob back to the start in 250 ms, `$done` false; nothing is notified. |
+| `onConfirm()` | `void` | The knob got to the end; override it for the action (empty). |
+| `confirmed(?\Closure $fn)` | `static` | The callback of the confirmation, after `onConfirm()`; `null` removes it. |
+
+<!-- @code-block language="php" label="Slide to start" -->
+```php
+use Baremetal\Slate\SlideButton;
+
+$start = new SlideButton(40, 260, 280, 'Slide to start');
+$start->confirmed(function () use ($start, $machine) {
+    $machine->start();
+    $start->label = 'Running';
+});
+$scene->add($start);
+// later, when the cycle is over
+$start->label = 'Slide to start';
+$start->reset();
+```
+<!-- @endcode-block -->
+
 ## Toggle
 
 <!-- @method name="Toggle::__construct(int|float $x, int|float $y, bool $on = false, Size $size = Size::Medium)" -->
@@ -207,6 +303,168 @@ $slate->show((new Scene())->add(new Brightness(20, 100, 320, min: 10, max: 100, 
 
 A write of `$value`, `$min`, `$max` or `$step` from your code brings `$value` into the range and onto the step and
 moves the knob at once, with no `onChange()`.
+
+## Stepper
+
+<!-- @method name="Stepper::__construct(int|float $x, int|float $y, int|float $value = 0, int|float $min = 0, int|float $max = 100, int|float $step = 1, Orientation $orientation = Orientation::Horizontal, string|\Closure $format = '%g', bool $wrap = false, int $w = 0)" -->
+
+A number changed one step at a time: a temperature, a count, a time. Two forms, chosen with `$orientation` (read-only
+after the constructor). `Stepper` is not final.
+
+- **`Orientation::Horizontal`** (default): a key `-` at the left and a key `+` at the right, 48 × 48, with the value
+  between them; 48 high. With `w: 0` the width is the two keys, the wider of the formatted `$min` and `$max` and a
+  padding of 12 on each side. It is measured again when `$min`, `$max`, `$step` or `$format` change, not when the
+  value does, so the keys do not move while the value changes.
+- **`Orientation::Vertical`**: a key with an up chevron (`$w` × 44), 8 px below it the value box (`$w` × 156: `well`
+  with a 1.5 px border in `accent`), 8 px below that a key with a down chevron; 260 high. `w: 0` gives 124.
+
+The keys are `raised` with a 1 px border in `borderStrong` and the theme's radius; the glyphs are 2 px lines in
+`text`. The value is drawn in the theme's `fontDisplay` (else `fontMono`, else `font`), in `text`.
+
+- **A tap.** A press on a key steps once at once: the key takes the pressed look (12 % toward white in 80 ms) and
+  `onChange($value)` runs. At the release, since the value changed, `onCommit($value)` runs, then the callback of
+  `committed()`.
+- **Held.** The key repeats after 400 ms, then every 120 ms, and every 50 ms once it has been held for 2 s. The
+  repeat runs on the controls' timer: PHP wakes only for the steps, and nothing is armed once the finger is up.
+  `onChange()` runs at most once per frame the compositor drew (a value held back goes out at a later step, or at
+  the end; at a limit, where no step follows, it goes out after a frame). The release, a `Cancel`, or the finger
+  more than 8 px out of the key stop the repeat; `onCommit()` and `committed()` run at the end (the release or a
+  `Cancel`) when the value changed since the press.
+- **The limits.** Without `$wrap`, a key whose step would change nothing (at `$min`, or at the last step at or below
+  `$max`) is drawn at 40 % and takes no press; a repeat stops there. With `$wrap`, a step past `$max` goes to `$min`
+  and one below `$min` goes to the last step at or below `$max`.
+- **The drag (Vertical).** A press on the value box and a drag: one step every `$theme->stepDragPx` px (24 by
+  default), up increases, counted from the value at the press. Inside a vertical `Scroll` that drag stays the
+  Stepper's; a drag that starts on a key goes to the `Scroll` at 8 px, as for a `Button` (the key's step at the press
+  stays, and is committed at the `Cancel`).
+- **An exception** in `onChange()` (or in a `$format` callable during a touch) propagates as one of a touch handler
+  does and ends the gesture: no more steps, no `onCommit()`. An exception in `$format` leaves the value and its
+  text as they were. The next touch works.
+- **From your code.** A write of `$value` (within the range; it goes onto the step) or of the range (which brings
+  `$value` into it) changes the text at once, with no `onChange()`. During a drag of the box, the drag goes on from
+  the value written, at the finger's position.
+- **Int or float.** As for the `Slider`: an `int` when `$min`, `$max` and `$step` are all `int`, a `float`
+  otherwise.
+
+`$format` is the text of the value:
+
+- **a string**: a printf format with exactly one numeric conversion (`d i u o x X f F e E g G`), flags `-+ #0`, a
+  width and a precision of at most 2 digits each, any other text around it, and `%%` for a `%`: `'%g'`, `'%02d'`,
+  `'%.1f °C'`, `'%d %%'`. `d`, `i` and the unsigned ones get the value rounded to an integer. It is formatted in C.
+- **a `Closure`** that takes the value as a `float` and returns the text (a `string`; anything else throws a
+  `\TypeError`). It is a PHP call on the PHP task: it runs when the value changes (a step, a drag, a repeat, your
+  code), and with `w: 0` Horizontal for `$min` and `$max` when the constructor runs and when `$min`, `$max`,
+  `$step` or `$format` change. Keep it quick: a held key calls it up to 20 times a second.
+
+<!-- @code-block language="php" label="Two steppers" -->
+```php
+<?php
+use Baremetal\Slate\{Slate, Scene, Stepper, Orientation};
+
+final class Target extends Stepper
+{
+    public function onCommit(int|float $value): void { save_target($value); }   // at the release
+}
+
+$slate = Slate::onboard();
+// 18.0 °C .. 28.0 °C by 0.5
+$temp = new Target(40, 40, value: 21.5, min: 18, max: 28, step: 0.5, format: '%.1f °C');
+// a timer, 00:00 .. 23:45 by 15 minutes, round the clock
+$time = new Stepper(100, 120, value: 90, min: 0, max: 1425, step: 15, orientation: Orientation::Vertical,
+    format: fn (float $m): string => sprintf('%02d:%02d', intdiv((int) $m, 60), (int) $m % 60), wrap: true);
+$time->committed(fn (int $m) => set_timer($m));
+$slate->show((new Scene())->add($temp, $time));
+```
+<!-- @endcode-block -->
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `$value` | `int\|float` | The value, between `$min` and `$max`, on the step. |
+| `$min`, `$max` | `int\|float` | The range; `$min` must be less than `$max`. |
+| `$step` | `int\|float` | The step: the values are `$min + k * $step`, up to the last one at or below `$max`. |
+| `$format` | `string\|\Closure` | The text of the value: a format or a callable (above). |
+| `$wrap` | `bool` | Past `$max` to `$min` and below `$min` to the last step. |
+| `$orientation` | `Orientation` (readonly) | `Horizontal` or `Vertical`. |
+| `onCommit(int\|float $value): void` | method | The value at the end of a touch that changed it. Empty: override it. |
+| `committed(?\Closure $fn): static` | method | Its callback (one; `null` removes it). It runs after `onCommit()`. |
+
+## Card
+
+<!-- @method name="Card::__construct(int|float $x, int|float $y, int $w, int $h, CardVariant $variant = CardVariant::Gradient, bool $shadow = false)" -->
+
+A themed container, `$w` × `$h`, for a group of elements that belong together: a program, a section of settings, a
+Wi-Fi network, a recipe, statistics, a notice. Its children (`add()`, `remove()`) are placed in the card's
+coordinates (`0, 0` is its top-left) and cut to its rectangle. `Card` is not final.
+
+- **The look** (`$variant`): a rounded rectangle, radius the theme's `$radius` + 4.
+  - `CardVariant::Gradient` (default): a vertical gradient from `surface` 4 % toward white at the top to `surface`
+    at the bottom, a 1 px border in `border`. Without the gradients built (`slate-effects`) it is `surface`.
+  - `CardVariant::Plain`: `surface`, a 1 px border in `border`.
+  - `CardVariant::Outline`: no fill (what is under the card shows through), a 1 px border in `borderStrong`.
+- **`$shadow`** is `Group`'s `?Shadow`; on a card it is drawn under the background and is not cut with the
+  children. The constructor's `shadow: true` sets `new Shadow(0, 10, 30, 0x80000000)` (10 px down, blur 30, black
+  at 50 %), `false` leaves it `null`. Write another `Shadow`, or `null`, at any time. Without the shadows built
+  (`slate-effects`) a `Shadow` cannot be made, so `shadow: true` leaves `$shadow` `null`, without an error.
+- **`$selected`**: the border becomes 1.5 px in `accent` and an `accent` tint at 10 % covers the card, in 200 ms
+  (and back the same way).
+- **The cut.** Content is clipped to the card's rectangle, not to its rounded corners: a child that reaches a corner
+  shows a few pixels past the curve. Keep content `radius` px from the corners (the theme's `$radius`; a padding of
+  16 is a good start).
+- **Touch.** A card is touchable only when it has an action. `$touchable` is `false` by default and becomes `true`
+  by itself when the class overrides `onTap()` (decided when the object is made) or when an
+  `on(TouchType::Tap, ...)` callback is set; `off(TouchType::Tap)` makes it `false` again (unless `onTap()` is
+  overridden). Once your code writes `$touchable`, or a subclass declares its own, that value wins. A touchable card
+  has the pressed look: its fill 12 % toward white in 80 ms (a gradient changes at once). A touchable child (a
+  `Button`, a `Toggle`) is above the card: it takes the touch first. A card without an action lets the touch through
+  to what is under it (the scene's `onTouch()`).
+
+<!-- @code-block language="php" label="Cards" -->
+```php
+<?php
+use Baremetal\Slate\{Slate, Scene, Card, CardVariant, Text, Toggle, Button, Touch, TouchType};
+
+$slate = Slate::onboard();
+$th = $slate->theme;
+
+// a program: tap the card to start it
+final class ProgramCard extends Card
+{
+    public function __construct(int $y, private string $name)
+    {
+        parent::__construct(24, $y, 312, 72, shadow: true);
+        $this->add(new Text(16, 16, $name, color: $this->theme->text),
+                   new Text(16, 40, '42 min', color: $this->theme->textMuted));
+    }
+
+    public function onTap(Touch $t): void { start_program($this->name); }
+}
+
+// a section of settings: a plain card around a row of its own
+$section = (new Card(24, 100, 312, 64, CardVariant::Plain))
+    ->add(new Text(16, 22, 'Child lock', color: $th->text), new Toggle(236, 17));
+
+// a Wi-Fi network: selectable with a callback
+$net = (new Card(24, 180, 312, 56))->add(new Text(16, 18, 'Kitchen-5G', color: $th->text));
+$net->on(TouchType::Tap, function () use ($net) { $net->selected = !$net->selected; });
+
+// a recipe, statistics, a notice: cards that only show
+$recipe = (new Card(24, 250, 150, 90))->add(new Text(16, 16, 'Lasagne', color: $th->text));
+$stats = (new Card(186, 250, 150, 90, CardVariant::Outline))
+    ->add(new Text(16, 16, '1 284', color: $th->text), new Text(16, 48, 'cycles', color: $th->textMuted));
+$notice = (new Card(24, 352, 312, 64, CardVariant::Outline))
+    ->add(new Text(16, 22, 'Descale soon', color: $th->danger), new Button(220, 12, 'Later', w: 76));
+
+$slate->show((new Scene())->add(new ProgramCard(24, 'Eco'), $section, $net, $recipe, $stats, $notice));
+```
+<!-- @endcode-block -->
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `$variant` | `CardVariant` | `Plain`, `Gradient` or `Outline`; a write changes the look at once. |
+| `$shadow` | `?Shadow` | `Group`'s: the shadow under the card's background (`shadow: true` in the constructor: `Shadow(0, 10, 30, 0x80000000)`). |
+| `$selected` | `bool` | The selected look: an `accent` border of 1.5 px and an `accent` tint, in 200 ms. |
+| `$touchable` | `bool` | `false` until the card has an action (above); a write from the code wins. |
+| `add(Element ...$e)`, `remove(Element ...$e)` | method | The children, in the card's coordinates, cut to its rectangle. |
 
 ## Choice
 
@@ -642,17 +900,27 @@ final class DrinkCard extends Control
 | When | Throws | Message |
 | --- | --- | --- |
 | A control made without a running Slate | `\Error` | `Baremetal\Slate\Button needs a running Slate: create the Slate before its controls` (the class of the object) |
-| `add()` or `remove()` on Slate's controls | `\Error` | `Baremetal\Slate\Button: a control builds its own parts` |
+| `add()` or `remove()` on Slate's controls (not on a `Card` or a `Dialog`) | `\Error` | `Baremetal\Slate\Button: a control builds its own parts` |
 | A write of `$w` or `$h` of Slate's controls | `\Error` | `Cannot modify Baremetal\Slate\Button::$w: the size of a control comes from its constructor and the theme` |
 | `Button`: `$w` outside 0..32767 | `\ValueError` | `Baremetal\Slate\Button::$w must be between 0 and 32767` |
 | `Button`: `$icon` not an absolute `.sli` or `.png` path | `\ValueError` | `Baremetal\Slate\Button::$icon must be an absolute path ending in .sli or .png` |
 | `Button`: a `.png` icon while png is not built | `\ValueError` | `png is not built in: add it to slate-images in composer.json` |
 | `Button`: `$fill` or `$color` outside `0..0xFFFFFF` | `\ValueError` | `Baremetal\Slate\Button::$fill must be a color, 0xRRGGBB` |
+| `HoldButton`: `$holdMs` outside 200..10000 (constructor or write; the old value stays) | `\ValueError` | `Baremetal\Slate\HoldButton::$holdMs must be between 200 and 10000` |
+| `SlideButton`: `$w` below 160 (above 32767: `...::$w must be at most 32767`) | `\ValueError` | `Baremetal\Slate\SlideButton::$w must be at least 160` |
+| `SlideButton`: a write of `$done` | `\Error` | `Cannot modify readonly property Baremetal\Slate\SlideButton::$done` |
 | `Slider`: `$w` outside 0..32767 | `\ValueError` | `Baremetal\Slate\Slider::$w must be between 0 and 32767` |
 | `Slider`: `$min`, `$max`, `$value` or `$step` not finite (`INF`, `NAN`) | `\ValueError` | `Baremetal\Slate\Slider::$value must be a finite number` (the name given) |
 | `Slider`: `$min` not less than `$max` (constructor or write; the old value stays) | `\ValueError` | `Baremetal\Slate\Slider::$min must be less than $max` |
 | `Slider`: `$step` 0 or less | `\ValueError` | `Baremetal\Slate\Slider::$step must be greater than 0` |
 | `Slider`: `$fill` outside `0..0xFFFFFF` | `\ValueError` | `Baremetal\Slate\Slider::$fill must be a color, 0xRRGGBB` |
+| `Stepper`: `$min` not less than `$max`, `$step` 0 or less, a number not finite (constructor or write; the old value stays) | `\ValueError` | `Baremetal\Slate\Stepper::$min must be less than $max`, `...::$step must be greater than 0`, `...::$value must be a finite number` (the name given) |
+| `Stepper`: `$value` outside the range (constructor or write) | `\ValueError` | `Baremetal\Slate\Stepper::$value must be between $min and $max` |
+| `Stepper`: a `$format` string without exactly one numeric conversion, or a width or precision of 3 digits or more | `\ValueError` | `Baremetal\Slate\Stepper::$format must hold one numeric conversion, as '%g' or '%02d'` |
+| `Stepper`: a `$format` callable that returns no string | `\TypeError` | `Baremetal\Slate\Stepper::$format must return a string, int returned` (the type returned) |
+| `Stepper`: `$w` outside 0..32767 | `\ValueError` | `Baremetal\Slate\Stepper::$w must be between 0 and 32767` |
+| `Stepper`: a write of `$orientation` | `\Error` | `Cannot modify readonly property Baremetal\Slate\Stepper::$orientation` |
+| `Card`: `$w` or `$h` outside 1..32767 | `\ValueError` | `Baremetal\Slate\Card::$w must be between 1 and 32767` (the name given) |
 | `Choice`: `$labels` empty or not all strings | `\ValueError` | `Baremetal\Slate\Choice::$labels must be a non-empty list of strings` |
 | `Choice`: `$selected` outside the labels (constructor or write; the old value stays) | `\ValueError` | `Baremetal\Slate\Choice::$selected must be between 0 and 2` (with `multi`: `...::$selected must be a list of indexes between 0 and 2`) |
 | `Choice`: `$icons` neither empty nor one per label | `\ValueError` | `Baremetal\Slate\Choice::$icons must be empty or hold one path per label` |

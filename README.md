@@ -6,7 +6,7 @@ by band, at the pace of the panel, with anti-aliased edges, alpha blending and o
 and blur, and images loaded in the background from flash or the microSD card. A screen that does not change costs
 nothing.
 
-It needs a panel driver with the band path of ext-display 1.1 (on the esp32 SDK, esp32-display-st77916 1.2 or
+It needs ext-display 1.2 and a panel driver with its band path (on the esp32 SDK, esp32-display-st77916 1.2 or
 later), ext-events 1.2 and ext-input 1.0. Platform-neutral: no HAL of its own.
 
 ## Install
@@ -40,9 +40,11 @@ $slate->show($home = new Home());
 $home->temp->text = '93 °C';   // drawn at the next frame
 ```
 
-Controls drawn with a theme (buttons, toggles, sliders, choices, setting rows, dialogs, toasts, progress rings and
-bars, spinners, step lists) are in [Controls](docs/usage/controls.md) and [Theme](docs/usage/theme.md); the
-`06-display/slate-controls` example shows them all on the round panel of the Waveshare ESP32-S3-Touch-LCD-1.85B.
+Controls drawn with a theme (buttons, hold and slide buttons, toggles, sliders, steppers, choices, cards, setting
+rows, dialogs, toasts, progress rings and bars, spinners, step lists) are in [Controls](docs/usage/controls.md) and
+[Theme](docs/usage/theme.md); a text field with an on-screen keyboard is in [Text input](docs/usage/text-input.md).
+The `06-display/slate-controls` and `06-display/slate-controls-2` examples show them all on the round panel of the
+Waveshare ESP32-S3-Touch-LCD-1.85B.
 
 ## Build options
 
@@ -50,7 +52,7 @@ bars, spinners, step lists) are in [Controls](docs/usage/controls.md) and [Theme
 | --- | --- | --- |
 | `slate-effects` | set of `gradients`, `shadows`, `blur` | all three |
 | `slate-images` | set of `png` (formats decoded on the board; `.sli` always) | `png` |
-| `slate-controls` | `true` / `false` (the theme and the controls) | `true` |
+| `slate-controls` | `true` / `false` (the theme, the controls and the on-screen keyboard) | `true` |
 | `slate-debug` | `true` / `false` | `false` |
 
 ## Documentation
@@ -63,6 +65,7 @@ bars, spinners, step lists) are in [Controls](docs/usage/controls.md) and [Theme
 - [Scroll](docs/usage/scroll.md)
 - [Touch](docs/usage/touch.md)
 - [Controls](docs/usage/controls.md)
+- [Text input](docs/usage/text-input.md)
 - [Theme](docs/usage/theme.md)
 - [Effects and build options](docs/usage/effects-and-options.md)
 - [Performance](docs/usage/performance.md)

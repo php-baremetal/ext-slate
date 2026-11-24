@@ -155,6 +155,12 @@ One finger at a time.
 - During a transition (`Slate::show()` with a `Transition`) the touches are ignored, as they are by
   `Scene::onTouch()`.
 
+### Several fingers
+
+With a multi-touch controller (ext-input 1.1, `TouchEvent::$id`), Slate follows the first finger down and ignores the
+others (their `Pressed`, `Moved` and `Released`, also for `Scene::onTouch()`) until that finger is released; the next
+finger down is then followed. A `Gesture` always passes.
+
 ### Scrolls
 
 A `Scroll` (`$touchable` is `true` by default) takes a touch in three ways:

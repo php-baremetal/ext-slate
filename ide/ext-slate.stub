@@ -1,5 +1,5 @@
 <?php
-// php-baremetal/ext-slate 1.3.0 — IDE helper, not loaded at runtime.
+// php-baremetal/ext-slate 1.4.0 — IDE helper, not loaded at runtime.
 
 namespace Baremetal\Slate {
     /**
@@ -251,17 +251,21 @@ namespace Baremetal\Slate {
          *
          * @param array<string, int|float|null> $props Property => final value, as a write of the property takes it.
          * @param int $ms One run, in milliseconds (at least 1).
-         * @param int $delay Milliseconds before the first run.
+         * @param int $delay Milliseconds before the first run; negative: the tween starts that far into its runs
+         *     (as CSS's negative animation-delay: a loop started in the middle of its cycle).
          * @param int $repeat Runs after the first; -1: forever (never done).
          * @param bool $yoyo The repeats go back and forth (an odd repeat ends where it started).
+         * @param int $fps 0: the values change at every frame; 1..255: at most that many times a second, on a grid
+         *     from the tween's start (the same instants on any panel). A large, slow change (a glow that breathes)
+         *     then costs fps frames a second instead of the panel's rate.
          * @throws \ValueError When a property is not animatable ("Baremetal\Slate\<Class>::$<name> cannot be
          *     animated"), is a gradient or null now or as the target ("... cannot be animated: it is a gradient",
          *     "... cannot be animated: it is null"), a value is
-         *     out of range, $props is empty, ms < 1 ("ms must be at least 1"), delay < 0 or repeat < -1 ("repeat must
-         *     be -1 or more"). Nothing changes then.
+         *     out of range, $props is empty, ms < 1 ("ms must be at least 1"), repeat < -1 ("repeat must be -1 or
+         *     more") or fps outside 0..255 ("fps must be between 0 and 255"). Nothing changes then.
          */
         public function animate(array $props, int $ms = 300, Ease $ease = Ease::OutCubic, int $delay = 0,
-                                int $repeat = 0, bool $yoyo = false): Tween {}
+                                int $repeat = 0, bool $yoyo = false, int $fps = 0): Tween {}
 
         /**
          * From now on, every write of these properties slides to its value in $ms instead of jumping (from where
@@ -393,12 +397,21 @@ namespace Baremetal\Slate {
         public ?Shadow $shadow;
 
         /**
-         * @throws \ValueError When a value is out of range, clip without a box, or blur > 0 when the blur effect
-         *     is not built in.
+         * The app's promise that the content covers the box (0, 0, w, h) with opaque pixels: true for the whole box,
+         * an int 0..254 for the box but its corners of that radius (as a RoundRect's), false (the default) for no
+         * promise. While the group is drawn from its cache (cache, or a shadow) and fully opaque, what is under that
+         * interior is not drawn; in a Scroll, a move copies it as the screen already shows it. A group that breaks
+         * the promise shows what was under it before.
+         */
+        public int|bool $opaque;
+
+        /**
+         * @throws \ValueError When a value is out of range, clip without a box, blur > 0 when the blur effect
+         *     is not built in, or opaque an int outside 0..254.
          */
         public function __construct(int|float $x = 0, int|float $y = 0, int|float $w = 0, int|float $h = 0,
                                     float $opacity = 1.0, bool $clip = false, bool $cache = false, int $blur = 0,
-                                    ?Shadow $shadow = null) {}
+                                    ?Shadow $shadow = null, int|bool $opaque = false) {}
 
         /**
          * Adds elements on top of the group's children.
@@ -874,9 +887,12 @@ namespace Baremetal\Slate {
          * on the screen then; at once when this one has ended or stopped. stop() of the first stops the chain.
          *
          * @param array<string, int|float|null> $props As for Element::animate().
+         * @param int $fps As for Element::animate(): 1..255 changes the values at most that many times a second; 0
+         *     (the default) at every frame.
          * @throws \ValueError As Element::animate().
          */
-        public function then(Element $e, array $props, int $ms = 300, Ease $ease = Ease::OutCubic): Tween {}
+        public function then(Element $e, array $props, int $ms = 300, Ease $ease = Ease::OutCubic,
+                             int $fps = 0): Tween {}
     }
 
     /**
@@ -890,7 +906,9 @@ namespace Baremetal\Slate {
 
     /**
      * The easing curves of animations (the standard Penner curves). OutBack goes past the end and comes back,
-     * OutBounce bounces at the end, OutElastic oscillates around it.
+     * OutBounce bounces at the end, OutElastic oscillates around it. The sine curves are a quarter (InSine,
+     * OutSine) and a half (InOutSine) of a cosine: x and y of a point turning on a circle are InOutSine yoyo loops a
+     * quarter of a turn apart.
      */
     enum Ease
     {
@@ -904,6 +922,9 @@ namespace Baremetal\Slate {
         case OutBack;
         case OutBounce;
         case OutElastic;
+        case InSine;
+        case OutSine;
+        case InOutSine;
     }
 
     /**
@@ -1149,13 +1170,36 @@ namespace Baremetal\Slate {
         /** A large number (the centre of a progress ring). */
         public readonly string $fontDisplay;
 
+        /** The shape of the screen: it decides how the on-screen keyboard shows. */
+        public readonly ScreenShape $shape;
+
+        /** The background of the keys of the on-screen keyboard. */
+        public readonly int $key;
+
+        /**
+         * The height of a key of the on-screen keyboard on a Rect screen, 32..80 (a Round screen may make it less).
+         * The Rect keyboard is 4 keyH + 5 keyGap high: leave at least 66 px of the screen above it for the field.
+         */
+        public readonly int $keyH;
+
+        /** The gap between the keys of the on-screen keyboard, 2..16. */
+        public readonly int $keyGap;
+
+        /** The text of the keys and of a TextField. */
+        public readonly string $fontKey;
+
+        /** The px of vertical drag for one step of a vertical Stepper, 8..96. */
+        public readonly int $stepDragPx;
+
         /**
          * @throws \ValueError For the first token out of range: a colour outside 0..0xFFFFFF
          *     ("Baremetal\Slate\Theme::$<token> must be a color, 0xRRGGBB"), $radius outside 0..64
          *     ("Baremetal\Slate\Theme::$radius must be between 0 and 64"), a height outside 24..128
          *     ("Baremetal\Slate\Theme::$<small|medium|large> must be between 24 and 128"), a font the firmware does not
          *     have ("Baremetal\Slate\Theme::$<font...> must be a font of the firmware: unknown font '<name>'
-         *     (available: <names>)").
+         *     (available: <names>)"), $keyH outside 32..80 ("Baremetal\Slate\Theme::$keyH must be between 32 and
+         *     80"), $keyGap outside 2..16 ("Baremetal\Slate\Theme::$keyGap must be between 2 and 16"), $stepDragPx
+         *     outside 8..96 ("Baremetal\Slate\Theme::$stepDragPx must be between 8 and 96").
          */
         public function __construct(int $bg = 0x0F1115, int $surface = 0x161A20, int $raised = 0x1C2129,
                                     int $well = 0x111419, int $border = 0x262C35, int $borderStrong = 0x343B46,
@@ -1164,7 +1208,39 @@ namespace Baremetal\Slate {
                                     int $info = 0x5CC8FF, int $success = 0x4ADE80, int $radius = 12, int $small = 40,
                                     int $medium = 48, int $large = 56, string $font = 'default',
                                     string $fontSmall = 'default', string $fontTitle = 'default',
-                                    string $fontMono = 'default', string $fontDisplay = 'default') {}
+                                    string $fontMono = 'default', string $fontDisplay = 'default',
+                                    ScreenShape $shape = ScreenShape::Rect, int $key = 0x1A222D, int $keyH = 48,
+                                    int $keyGap = 6, string $fontKey = 'default', int $stepDragPx = 24) {}
+    }
+
+    /**
+     * The shape of the screen (Theme::$shape). On Rect the on-screen keyboard rises from the bottom; on Round it
+     * covers the screen, with a copy of the field at the top and rows cut to the circle.
+     */
+    enum ScreenShape
+    {
+        case Rect;
+        case Round;
+    }
+
+    /**
+     * The layout of a Stepper: Horizontal (- value +) or Vertical (up, value, down).
+     */
+    enum Orientation
+    {
+        case Horizontal;
+        case Vertical;
+    }
+
+    /**
+     * The look of a Card: Plain (surface), Gradient (a vertical gradient from surface 4 % lighter to surface),
+     * Outline (no fill, a borderStrong border).
+     */
+    enum CardVariant
+    {
+        case Plain;
+        case Gradient;
+        case Outline;
     }
 
     /**
@@ -1286,17 +1362,18 @@ namespace Baremetal\Slate {
         protected function pressed(bool $down): void {}
 
         /**
-         * Adds parts to a control of your own (a class that extends Control directly).
+         * Adds parts to a control of your own (a class that extends Control directly), or children to a Card (in the
+         * card's coordinates, cut to its rectangle).
          *
-         * @throws \Error On Slate's controls ("<Class>: a control builds its own parts").
+         * @throws \Error On Slate's other controls ("<Class>: a control builds its own parts").
          * @throws \LogicException When an element already belongs to a group, or would contain itself.
          */
         public function add(Element ...$e): static {}
 
         /**
-         * Takes parts out of a control of your own.
+         * Takes parts out of a control of your own, or children out of a Card.
          *
-         * @throws \Error On Slate's controls ("<Class>: a control builds its own parts").
+         * @throws \Error On Slate's other controls ("<Class>: a control builds its own parts").
          */
         public function remove(Element ...$e): static {}
     }
@@ -1344,6 +1421,99 @@ namespace Baremetal\Slate {
 
         /** The pressed look (call it from an override to keep it). */
         protected function pressed(bool $down): void {}
+    }
+
+    /**
+     * A Button that acts only when held: at a Press a fill grows from the left across the button in $holdMs
+     * (linear), in the variant's colour at 35 % (Danger: danger; Primary, Outline: accent; Secondary, Ghost: text).
+     * When it gets to the end, onConfirm() and then the callback of confirmed() run (an exception stops there), the
+     * button stays full 200 ms and the fill fades in 150 ms. Released before the end, a Cancel, the finger out of
+     * the button or $enabled set to false: the fill goes back to empty in 150 ms and nothing is notified. A Tap
+     * reaches neither onTap() nor the Tap callback of on() (no double action). The fill is the compositor's: while
+     * the button is held PHP wakes only for the touch's Hold and for the confirmation.
+     *
+     * $holdMs is Element::$holdMs (with the range 200..10000 here), so the touch's Hold (onHold(), on(Hold)) also
+     * arrives around the confirmation; the order between onHold() and onConfirm() is not guaranteed.
+     */
+    class HoldButton extends Button
+    {
+        /** How long to hold, 200..10000 ms; read at each Press. */
+        public int $holdMs = 1000;
+
+        /**
+         * @param int $holdMs How long to hold, 200..10000 ms.
+         * @throws \Error Without a running Slate ("Baremetal\Slate\HoldButton needs a running Slate: create the
+         *     Slate before its controls").
+         * @throws \ValueError As Button's; $holdMs outside 200..10000, also at a write
+         *     ("Baremetal\Slate\HoldButton::$holdMs must be between 200 and 10000").
+         */
+        public function __construct(int|float $x, int|float $y, string $text, Variant $variant = Variant::Danger,
+                                    Size $size = Size::Medium, int $w = 0, Shape $shape = Shape::Rounded,
+                                    ?string $icon = null, int $holdMs = 1000) {}
+
+        /** The hold got to the end: override it for the action (empty here). */
+        public function onConfirm(): void {}
+
+        /**
+         * The callback of the confirmation, after onConfirm(); null: none.
+         *
+         * @param (\Closure(): void)|null $fn
+         */
+        public function confirmed(?\Closure $fn): static {}
+    }
+
+    /**
+     * Slide to confirm: a pill $w x 64 (accent at 8 % over bg, a 1 px border in accent at 40 %) with a round knob of
+     * 56 (accent, 4 px from the ends, a chevron in bg, a glow in accent at 45 % when the shadows effect is built). The
+     * label (accent, the theme's font) is centred in the space right of the knob; behind the knob the track fills in
+     * accent at 25 %. $x and $y are the top-left; $w and $h (inherited) read the size and cannot be written.
+     *
+     * The touch: a press anywhere on the control never moves the knob; the knob then follows the finger by as much as
+     * it moves (also when the press is on the track), between its two ends, the label fading as it goes, so confirming
+     * takes the finger across the knob's whole run. At the release the knob is where the last move left it. Released
+     * at 90 % of the way or more: the knob runs to the end in 120 ms, then $done is true,
+     * onConfirm() and then the callback of confirmed() run (an exception stops there). Released before: it springs
+     * back in 250 ms and nothing is notified. A Cancel (a Scroll took the finger past 8 px, $enabled set to false, the
+     * control hidden...) springs back too, without a notification. While it runs to the end and while $done it takes
+     * no touch; reset() brings it back.
+     *
+     * $hint (true by default): the chevrons ">>" after the label nudge (8 px right and from half to full opacity, and
+     * back, every 1.4 s) and, when the gradients effect is built, a 60 px shine band runs under the label from under
+     * the knob to about 250 px into the track every 2.6 s, fading out (on a short track it stops before the rounded
+     * end). They are the compositor's (PHP does not wake for them), they wait while the control is hidden and stop
+     * while $done.
+     */
+    class SlideButton extends Control
+    {
+        /** The text right of the knob. */
+        public string $label;
+
+        /** The chevrons and the shine band that invite to slide. */
+        public bool $hint;
+
+        /** The knob got to the end and stayed there; false again after reset(). */
+        public readonly bool $done;
+
+        /**
+         * @param int $w The width, at least 160.
+         * @throws \Error Without a running Slate ("Baremetal\Slate\SlideButton needs a running Slate: create the
+         *     Slate before its controls").
+         * @throws \ValueError $w below 160 ("Baremetal\Slate\SlideButton::$w must be at least 160") or above 32767.
+         */
+        public function __construct(int|float $x, int|float $y, int $w, string $label, bool $hint = true) {}
+
+        /** The knob back to the start in 250 ms, $done false; nothing is notified. */
+        public function reset(): void {}
+
+        /** The knob got to the end: override it for the action (empty here). */
+        public function onConfirm(): void {}
+
+        /**
+         * The callback of the confirmation, after onConfirm(); null: none.
+         *
+         * @param (\Closure(): void)|null $fn
+         */
+        public function confirmed(?\Closure $fn): static {}
     }
 
     /**
@@ -1431,6 +1601,249 @@ namespace Baremetal\Slate {
          * the value.
          */
         public function committed(?\Closure $fn): static {}
+    }
+
+    /**
+     * A number changed one step at a time, in two orientations. $x and $y are the top-left; $w and $h (inherited) read
+     * the size and cannot be written.
+     *
+     * - Horizontal: a key "-" at the left and a key "+" at the right (48 x 48, the theme's radius, raised with a 1 px
+     *   border in borderStrong, the glyph in text), the value's text centred between them; 48 high. $w 0: the two keys,
+     *   the wider of the formatted $min and $max and a padding of 12 on each side (measured again when $min, $max,
+     *   $step or $format change, not when the value does).
+     * - Vertical: a key "up" ($w x 44), 8 px below it the value box ($w x 156: well, a 1.5 px border in accent) with
+     *   the text centred, 8 px below that a key "down"; 260 high. $w 0: 124.
+     *
+     * The text is in the theme's fontDisplay (else fontMono, else font), in text. $format is a printf format with one
+     * numeric conversion ('%g', '%02d', '%.1f °C'; a width and a precision of at most 2 digits each), or a Closure
+     * that gets the value as a float and returns the text: it runs on the PHP task when the value changes (a gesture,
+     * a repeat, the code) and, with $w 0 Horizontal, for $min and $max when the constructor runs and when $min, $max,
+     * $step or $format change.
+     *
+     * The touch: a press on a key steps once at once (the key takes the pressed look: 12 % toward white in 80 ms) and
+     * calls onChange($value); held, the key repeats after 400 ms, then every 120 ms, every 50 ms once held for 2 s.
+     * onChange() runs at most once per frame of the compositor (a value held back goes out at a later step, or at the
+     * end; at a limit, after a frame). A key whose step would change nothing (at $min or $max without $wrap) is drawn
+     * at 40 % and takes no press; the repeat stops there. The release, a Cancel, or the finger more than 8 px out of
+     * the key stop the repeat; at the release (and at a Cancel), when the value changed since the press:
+     * onCommit($value), then the callback of committed(). Vertical, a press on the box: dragging steps once every
+     * $theme->stepDragPx px (up increases), from the value at the press; in a vertical Scroll that drag stays the
+     * Stepper's (a drag that starts on a key goes to the Scroll at 8 px, as for a Button). An exception in onChange()
+     * (or in $format) ends the gesture: no more steps, no onCommit(). With $wrap a step past $max goes to $min and one
+     * below $min to the last step at or below $max.
+     *
+     * $value (and what onChange() and onCommit() receive) is an int when $min, $max and $step are all int, a float
+     * otherwise. A write of $value (within the range, onto the step) or of the range (which brings $value into it)
+     * changes the text at once and calls no onChange(); during a drag of the box the drag goes on from that value. An
+     * exception in $format leaves the value and its text as they were.
+     */
+    class Stepper extends Control
+    {
+        /** The value, between $min and $max, on the step. */
+        public int|float $value;
+
+        /** The lower end of the range, less than $max. */
+        public int|float $min;
+
+        /** The upper end of the range. */
+        public int|float $max;
+
+        /** The step: the values are $min + k * $step. Greater than 0. */
+        public int|float $step;
+
+        /**
+         * The text of the value: a printf format with one numeric conversion, or a Closure(float $value): string.
+         * @var string|(\Closure(float): string)
+         */
+        public string|\Closure $format;
+
+        /** Past $max to $min and below $min to the last step (the keys never go to 40 %). */
+        public bool $wrap;
+
+        /** Horizontal (- value +) or Vertical (up, the value box, down). */
+        public readonly Orientation $orientation;
+
+        /**
+         * @param string|(\Closure(float): string) $format
+         * @param int $w The width; 0: from the formatted $min and $max (Horizontal), 124 (Vertical).
+         * @throws \Error Without a running Slate ("Baremetal\Slate\Stepper needs a running Slate: create the Slate
+         *     before its controls").
+         * @throws \ValueError $min not less than $max ("Baremetal\Slate\Stepper::$min must be less than $max"),
+         *     $step 0 or less ("Baremetal\Slate\Stepper::$step must be greater than 0"), a number not finite
+         *     ("Baremetal\Slate\Stepper::$value must be a finite number"), $value outside the range
+         *     ("Baremetal\Slate\Stepper::$value must be between $min and $max"), a $format that is not a format
+         *     with one numeric conversion ("Baremetal\Slate\Stepper::$format must hold one numeric conversion, as
+         *     '%g' or '%02d'"), $w outside 0..32767 ("Baremetal\Slate\Stepper::$w must be between 0 and 32767");
+         *     the same on a write (the old value stays).
+         * @throws \TypeError A $format Closure that returns no string ("Baremetal\Slate\Stepper::$format must return
+         *     a string, int returned"), also on a write.
+         */
+        public function __construct(int|float $x, int|float $y, int|float $value = 0, int|float $min = 0,
+                                    int|float $max = 100, int|float $step = 1,
+                                    Orientation $orientation = Orientation::Horizontal,
+                                    string|\Closure $format = '%g', bool $wrap = false, int $w = 0) {}
+
+        /** The value at the end of a touch that changed it. Empty: override it. */
+        public function onCommit(int|float $value): void {}
+
+        /**
+         * The callback of the end of a touch that changed the value (one; a new one replaces it, null removes it). It
+         * runs after onCommit(), with the value.
+         */
+        public function committed(?\Closure $fn): static {}
+
+        /** The pressed look of the key held (call it from an override to keep it). */
+        protected function pressed(bool $down): void {}
+    }
+
+    /**
+     * A themed container, $w x $h: a program, a settings section, a Wi-Fi network, a recipe, statistics, a notice.
+     * $x and $y are the top-left; $w and $h (inherited) read the size and cannot be written.
+     *
+     * The background is a rounded rectangle (radius the theme's + 4) after $variant: Plain (surface, a 1 px border in
+     * border), Gradient (a vertical gradient from surface 4 % toward white at the top to surface at the bottom, a 1 px
+     * border in border; surface when the gradients are not built) or Outline (no fill, a 1 px border in
+     * borderStrong). $selected: the border becomes 1.5 px in accent and an accent tint at 10 % covers the card, in
+     * 200 ms.
+     *
+     * $shadow is Group's ?Shadow: on a Card it is drawn under the background (not cut with the children). The
+     * constructor's bool $shadow sets it: true gives new Shadow(0, 10, 30, 0x80000000) (black at 50 %), false null.
+     * Write another Shadow, or null, at any time. Without the shadows built a Shadow cannot be made, so shadow: true
+     * leaves $shadow null (no error).
+     *
+     * add() and remove() (Control's) take its children: their coordinates are the card's (0, 0 its top-left) and
+     * they are cut to the card's rectangle. The cut is a rectangle, not the rounded corners: keep content
+     * $theme->radius px from the corners. The shadow is outside the cut.
+     *
+     * Touch: a card is touchable only when it has an action. $touchable is false by default and becomes true by itself
+     * when the class overrides onTap() (decided when the object is made) or an on(TouchType::Tap, ...) callback is set;
+     * off(TouchType::Tap) makes it false again (unless onTap() is overridden). Once the code writes $touchable (or a
+     * subclass declares its own), that value wins. A touchable card has the pressed look (its fill 12 % toward white
+     * in 80 ms; a gradient's at once). A touchable child takes the touch before the card.
+     */
+    class Card extends Control
+    {
+        /** The look of the background; a write changes it at once. */
+        public CardVariant $variant;
+
+        /** The selected look (an accent border and tint), in 200 ms. */
+        public bool $selected = false;
+
+        /** Touchable only with an action: see the class. */
+        public bool $touchable = false;
+
+        /**
+         * @param bool $shadow true: $shadow = new Shadow(0, 10, 30, 0x80000000) (null without the shadows built).
+         * @throws \Error Without a running Slate ("Baremetal\Slate\Card needs a running Slate: create the Slate before
+         *     its controls").
+         * @throws \ValueError $w or $h outside 1..32767 ("Baremetal\Slate\Card::$w must be between 1 and 32767", the
+         *     name given).
+         */
+        public function __construct(int|float $x, int|float $y, int $w, int $h,
+                                    CardVariant $variant = CardVariant::Gradient, bool $shadow = false) {}
+
+        /** The pressed look (call it from an override to keep it). */
+        protected function pressed(bool $down): void {}
+    }
+
+    /**
+     * One line of text typed by the user: a name, a Wi-Fi password, a search. $x and $y are the top-left; the field
+     * is $w x 54 ($w and $h, inherited, read the size and cannot be written).
+     *
+     * The look: a well (a 1.5 px border in border, the theme's radius) with the text in the theme's fontKey, 12 px
+     * from the left; the placeholder in textMuted while the text is empty. With the focus the border is accent, a
+     * ring of accent at 12 % shows 4 px around the field (both in 150 ms) and a 2 px cursor in accent blinks every
+     * 500 ms. A text wider than the field scrolls so the cursor stays 12 px inside it.
+     *
+     * The text is printable Latin-1 (U+0020-U+007E and U+00A0-U+00FF: the accented letters of the western European
+     * languages), held as UTF-8, at most $maxLength characters (1..256). $cursor counts characters (0..the length).
+     *
+     * Password: with $password the text shows as dots (one every 14 px; up to about 1600 px of field). With $reveal as
+     * well an eye key (44 px) at the right shows and hides the text (a tap on it gives the field the focus); the text
+     * shows only while the field has the focus.
+     *
+     * The focus: one field at a time has it ($focused). focus() gives it (the field must be in the scene shown,
+     * visible with its ancestors, enabled and, while a Dialog is open, inside it), and so does a tap on a field
+     * without it while the keyboard is closed; with the focus a tap places the cursor at the nearest character
+     * boundary. The focus goes at blur(), after onSubmit(), at a tap outside the keyboard (Rect) or on its x key
+     * (Round), when the field is hidden, removed or disabled (itself or an ancestor), when a Dialog opens over it,
+     * and when another scene is shown or the Slate stops.
+     *
+     * The on-screen keyboard (no class) opens with the focus, above the scene, its dialogs and the toasts. On Rect
+     * (Theme::$shape) a panel 4 keyH + 5 keyGap high slides up in 250 ms and the scene slides up with it when the
+     * field would be covered; on Round it fades in over the whole screen in 200 ms, with a copy of the field at the
+     * top. Three pages (letters, ?123, #+=), a shift (one tap: once; two within 300 ms: locked), the Latin-1 accents
+     * of a e i o u y c n s on a 400 ms press, backspace that repeats, Enter. It closes with the focus, at once when
+     * another scene is shown. Typing
+     * comes from Slate's on-screen keyboard: each change calls onChange($text), then the callback of changed(), at
+     * most once per frame (a change held back goes out 20 ms later, at the next change after a frame, before
+     * onSubmit() and when the field loses the focus; not when another scene is shown); Enter calls onSubmit($text),
+     * then the callback of submitted(), and the field loses the focus. A write of $text (the cursor goes to the end),
+     * $cursor or the other properties redraws and calls no onChange().
+     *
+     * The cursor's blink is the one thing that wakes a still screen: twice a second while a field has the focus,
+     * redrawing only the cursor.
+     */
+    class TextField extends Control
+    {
+        /** The text, printable Latin-1 in UTF-8; a write puts the cursor at the end (no onChange()). */
+        public string $text;
+
+        /** Shown in textMuted while the text is empty. */
+        public string $placeholder;
+
+        /** The most characters the field holds, 1..256 (not less than the text's length). */
+        public int $maxLength;
+
+        /** The cursor, in characters from the start: 0..the text's length. */
+        public int $cursor;
+
+        /** The text shown as dots. */
+        public bool $password;
+
+        /** With $password: the eye key that shows and hides the text. */
+        public bool $reveal;
+
+        /** The field has the focus (focus(), a tap): its cursor blinks and the keyboard types into it. */
+        public readonly bool $focused;
+
+        /**
+         * @param int $w The width, 80..32767.
+         * @param int $maxLength The most characters, 1..256.
+         * @throws \Error Without a running Slate ("Baremetal\Slate\TextField needs a running Slate: create the Slate
+         *     before its controls").
+         * @throws \ValueError $w outside 80..32767 ("Baremetal\Slate\TextField::$w must be between 80 and 32767"),
+         *     $maxLength outside 1..256 ("Baremetal\Slate\TextField::$maxLength must be between 1 and 256"), a
+         *     $text that is not printable Latin-1 ("Baremetal\Slate\TextField::$text must hold only printable
+         *     Latin-1 characters (U+0020-U+007E, U+00A0-U+00FF)") or longer than $maxLength
+         *     ("Baremetal\Slate\TextField::$text must be at most <n> characters"). A write is checked the same way
+         *     (the old value stays), and also $cursor ("Baremetal\Slate\TextField::$cursor must be between 0 and
+         *     <n>") and $maxLength below the text's length ("Baremetal\Slate\TextField::$maxLength must be at least
+         *     the text's length (<n>)").
+         */
+        public function __construct(int|float $x, int|float $y, int $w, string $text = '', string $placeholder = '',
+                                    int $maxLength = 64, bool $password = false, bool $reveal = false) {}
+
+        /**
+         * Gives the field the focus (the field that had it loses it; its change held back goes out first). Nothing
+         * when it has it already.
+         * @throws \Error When the field is not in the scene shown, visible with its ancestors, enabled and (with a
+         *     Dialog open) inside it
+         *     ("Baremetal\Slate\TextField::focus() needs the field in the scene shown").
+         */
+        public function focus(): static {}
+
+        /** Takes the focus away (its change held back goes out first); nothing without it. */
+        public function blur(): static {}
+
+        /** Enter on the keyboard, with the text. Empty: override it. */
+        public function onSubmit(string $text): void {}
+
+        /**
+         * The callback of Enter (one; a new one replaces it, null removes it). It runs after onSubmit(), with the
+         * text; then the field loses the focus.
+         */
+        public function submitted(?\Closure $fn): static {}
     }
 
     /**

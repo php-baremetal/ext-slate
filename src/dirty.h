@@ -35,5 +35,9 @@ slate_rect_t slate_rect_and(slate_rect_t a, slate_rect_t b);
 slate_rect_t slate_rect_or(slate_rect_t a, slate_rect_t b);
 /* a contains b (an empty b is contained in anything). */
 int slate_rect_contains(slate_rect_t a, slate_rect_t b);
+/* a minus b: the parts of a's rectangles that no rectangle of b covers, into out (at most max, never overlapping;
+   edges stay where a's and b's are, so even columns stay even). The count, or -1 when they would take more than
+   max (out then holds nothing usable). */
+int slate_dirty_sub(const slate_dirty_t *a, const slate_dirty_t *b, slate_rect_t *out, int max);
 
 #endif

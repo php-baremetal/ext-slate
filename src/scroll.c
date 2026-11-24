@@ -149,10 +149,76 @@ bool slate_scroll_press(slate_scroll_t *s, float x, float y, int64_t t_us)
     }
     s->armed = true;
     s->anchored = false;
+    s->rs_t = INT64_MIN;
+    s->rs_now = INT64_MIN;
+    s->rs_n = 0;
     s->stopped = moving;
     s->ended = false;
     refresh(s);
     return moving;
+}
+
+/* The drawn position for the unconstrained content position raw (the rubber band past an edge, or the edge). */
+static void place(slate_scroll_t *s, const float raw[2])
+{
+    for (int i = 0; i < 2; i++) {
+        slate_sc_axis_t *a = &s->ax[i];
+        if (!axis_ok(s, i)) continue;
+        float r = raw[i];
+        if (r < 0.0f) a->pos = s->bounce ? -rubber(-r, a->view) : 0.0f;
+        else if (r > a->max) a->pos = s->bounce ? a->max + rubber(r - a->max, a->view) : a->max;
+        else a->pos = r;
+    }
+}
+
+void slate_scroll_resample(slate_scroll_t *s, bool on)
+{
+    s->resample = on;
+}
+
+bool slate_scroll_resampling(const slate_scroll_t *s)
+{
+    return s->resample && s->armed && s->dragging;
+}
+
+/* The point k back from the latest (0: the latest). */
+static const slate_sc_point_t *back(const slate_scroll_t *s, int k)
+{
+    return &s->pts[(s->head + 2 * SLATE_SCROLL_POINTS - 1 - k) % SLATE_SCROLL_POINTS];
+}
+
+bool slate_scroll_drag_at(slate_scroll_t *s, int64_t now_us)
+{
+    if (!slate_scroll_resampling(s) || s->npoints < 1) return false;
+    const slate_sc_point_t *l = back(s, 0);
+    int64_t age = now_us - l->t_us;
+    s->rs_age[s->rs_n++ % 8] = (int32_t)(age < 0 ? 0 : age > SLATE_SCROLL_RESAMPLE_MAX_US ? SLATE_SCROLL_RESAMPLE_MAX_US : age);
+    int32_t lag = SLATE_SCROLL_RESAMPLE_MIN_US;
+    for (int k = 0; k < (s->rs_n < 8 ? s->rs_n : 8); k++) {
+        lag = s->rs_age[k] > lag ? s->rs_age[k] : lag;
+    }
+    int64_t t = now_us - lag;
+    if (t < s->rs_t) t = s->rs_t;       /* never back */
+    s->rs_t = t;
+    s->rs_now = now_us;
+    float raw[2] = { l->x, l->y };      /* past the latest point: held there */
+    if (t < l->t_us) {
+        int k = 0;
+        while (k + 1 < s->npoints && back(s, k + 1)->t_us > t) k++;
+        const slate_sc_point_t *b = back(s, k);   /* the oldest point after t */
+        if (k + 1 < s->npoints) {
+            const slate_sc_point_t *a = back(s, k + 1);   /* at or before t */
+            float f = b->t_us > a->t_us ? (float)(t - a->t_us) / (float)(b->t_us - a->t_us) : 1.0f;
+            raw[0] = a->x + (b->x - a->x) * f;
+            raw[1] = a->y + (b->y - a->y) * f;
+        } else {
+            raw[0] = b->x;   /* before the oldest point kept */
+            raw[1] = b->y;
+        }
+    }
+    float x0 = s->ax[0].pos, y0 = s->ax[1].pos;
+    place(s, raw);
+    return s->ax[0].pos != x0 || s->ax[1].pos != y0;
 }
 
 void slate_scroll_drag(slate_scroll_t *s, float x, float y, int64_t t_us)
@@ -169,14 +235,9 @@ void slate_scroll_drag(slate_scroll_t *s, float x, float y, int64_t t_us)
     }
     for (int i = 0; i < 2; i++) {
         slate_sc_axis_t *a = &s->ax[i];
-        raw[i] = a->raw0;
-        if (!axis_ok(s, i)) continue;
-        float r = a->raw0 - (f[i] - a->f0);
-        raw[i] = r;
-        if (r < 0.0f) a->pos = s->bounce ? -rubber(-r, a->view) : 0.0f;
-        else if (r > a->max) a->pos = s->bounce ? a->max + rubber(r - a->max, a->view) : a->max;
-        else a->pos = r;
+        raw[i] = axis_ok(s, i) ? a->raw0 - (f[i] - a->f0) : a->raw0;
     }
+    if (!s->resample) place(s, raw);   /* resampled: drawn at the frames' times (slate_scroll_drag_at) */
     add_point(s, t_us, raw[0], raw[1]);
     s->dragging = true;
     refresh(s);
@@ -217,25 +278,27 @@ static void start_spring(slate_sc_axis_t *a, float edge, float sign, float x0, f
     a->v = 0.0f;
 }
 
-static bool start_snap(slate_sc_axis_t *a, float v, int64_t t, int snap_max)
+/* rel: the release position the target is chosen from (the finger's; the curve starts at a->pos, where the content
+   is drawn, which a resampled drag may have a little behind it). */
+static bool start_snap(slate_sc_axis_t *a, float v, int64_t t, int snap_max, float rel)
 {
     float target, dur_us;
     float snap = (float)a->snap;
     if (fabsf(v) < STOP_V) {
-        float lo = floorf(a->pos / snap) * snap, hi = lo + snap;
-        target = (a->pos - lo <= hi - a->pos) ? lo : hi;
+        float lo = floorf(rel / snap) * snap, hi = lo + snap;
+        target = (rel - lo <= hi - rel) ? lo : hi;
         dur_us = SNAP_SLOW_US;
     } else {
-        target = roundf((a->pos + v * TAU_S) / snap) * snap;
+        target = roundf((rel + v * TAU_S) / snap) * snap;
         dur_us = 0.0f;
     }
-    float nat = a->pos + v * TAU_S;
+    float nat = rel + v * TAU_S;
     if (fabsf(v) >= STOP_V && fabsf(a->max - nat) < fabsf(target - nat)) target = a->max;
-    else if (fabsf(v) < STOP_V && fabsf(a->max - a->pos) < fabsf(target - a->pos)) target = a->max;
+    else if (fabsf(v) < STOP_V && fabsf(a->max - rel) < fabsf(target - rel)) target = a->max;
     if (snap_max > 0 && fabsf(v) >= STOP_V) {
         /* at most snap_max snap points in the direction of the fling, from the snap point at or behind the release
            position; one-sided: the limit never moves the target against the fling */
-        int last = snap_last(a), i = snap_behind(a, a->pos, v);
+        int last = snap_last(a), i = snap_behind(a, rel, v);
         if (v > 0.0f) target = fminf(target, snap_value(a, i + snap_max > last ? last : i + snap_max));
         else target = fmaxf(target, snap_value(a, i - snap_max < 0 ? 0 : i - snap_max));
     }
@@ -253,7 +316,7 @@ static bool start_snap(slate_sc_axis_t *a, float v, int64_t t, int snap_max)
     return true;
 }
 
-static void release_motion(slate_scroll_t *s, int64_t t_us, const float v[2])
+static void release_motion(slate_scroll_t *s, int64_t t_us, const float v[2], const float rel[2])
 {
     for (int i = 0; i < 2; i++) {
         slate_sc_axis_t *a = &s->ax[i];
@@ -262,7 +325,7 @@ static void release_motion(slate_scroll_t *s, int64_t t_us, const float v[2])
         if (a->pos < 0.0f) { start_spring(a, 0.0f, -1.0f, -a->pos, -v[i] * band_slope(-a->pos, a->view), t_us); continue; }
         if (a->pos > a->max) { start_spring(a, a->max, 1.0f, a->pos - a->max, v[i] * band_slope(a->pos - a->max, a->view), t_us); continue; }
         if (!axis_ok(s, i) || a->max <= 0.0f) continue;
-        if (a->snap > 0) { start_snap(a, v[i], t_us, s->snap_max); continue; }
+        if (a->snap > 0) { start_snap(a, v[i], t_us, s->snap_max, rel ? rel[i] : a->pos); continue; }
         if (fabsf(v[i]) >= STOP_V) { a->mode = M_FLING; a->v = v[i]; a->t0 = t_us; }
     }
 }
@@ -282,13 +345,29 @@ void slate_scroll_release(slate_scroll_t *s, int64_t t_us)
         }
         if (!over && !snapped) { s->armed = false; s->npoints = 0; s->head = 0; refresh(s); return; }
     }
+    float rel[2] = { s->ax[0].pos, s->ax[1].pos };
+    if (s->dragging && s->resample && s->npoints > 0) {
+        const slate_sc_point_t *l = back(s, 0);
+        rel[0] = axis_ok(s, 0) ? clampf(l->x, 0.0f, s->ax[0].max) : rel[0];   /* the finger's release position */
+        rel[1] = axis_ok(s, 1) ? clampf(l->y, 0.0f, s->ax[1].max) : rel[1];
+    }
+    if (s->dragging && s->resample) {
+        if (v[0] == 0.0f && v[1] == 0.0f) {
+            if (s->npoints > 0) {
+                const slate_sc_point_t *l = back(s, 0);
+                place(s, (float[2]){ l->x, l->y });   /* no motion follows: the content rests where the finger left */
+            }
+        } else if (s->rs_now != INT64_MIN && s->rs_now < t_us) {
+            t_us = s->rs_now;   /* the motion starts where and when the drag was last drawn */
+        }
+    }
     s->last_now = t_us;
     bool was_drag = s->dragging;
     s->armed = false;
     s->dragging = false;
     s->npoints = 0;
     s->head = 0;
-    release_motion(s, t_us, v);
+    release_motion(s, t_us, v, rel);
     refresh(s);
     if (was_drag && s->state == SLATE_SC_IDLE) s->ended = true;    /* a drag always ends: no motion follows */
 }
@@ -296,6 +375,10 @@ void slate_scroll_release(slate_scroll_t *s, int64_t t_us)
 void slate_scroll_cancel(slate_scroll_t *s, int64_t t_us)
 {
     if (!s->armed) return;
+    if (s->dragging && s->resample && s->npoints > 0) {
+        const slate_sc_point_t *l = back(s, 0);
+        place(s, (float[2]){ l->x, l->y });   /* where the finger was last */
+    }
     s->npoints = 0;                     /* no points: velocity 0 */
     s->head = 0;
     slate_scroll_release(s, t_us);

@@ -36,6 +36,20 @@
    never rests past an edge. A fling crossing an edge is split at the exact crossing time, so the overscroll does
    not depend on the frame phase.
 
+   Resampling (slate_scroll_resample, off after init; the engine turns it on). The touch points come when the touch
+   driver reads them (every 10 ms or so, a few in a burst when the task that delivers them was busy), the frames come
+   at the panel's pace: drawn as they come, the content moves by uneven steps (one point in a frame, two or none in
+   the next). With resampling a drag point only records the finger; slate_scroll_drag_at(now) draws the drag where
+   the finger was at now - lag, interpolated between the two points around that time (past the latest point: held
+   there). The lag follows the delivery: the largest age the latest point had at the last 8 frames (how late points
+   come, plus the reading period), held to SLATE_SCROLL_RESAMPLE_MIN_US..SLATE_SCROLL_RESAMPLE_MAX_US, so that a
+   frame almost always falls between two points it already has. The steps then follow the frames' times: even for an
+   even finger, at the cost of that lag; once the finger stops the content reaches its point. A release with
+   velocity starts its motion from the position last drawn, as of the frame that drew it (no jump: the next frame
+   moves on from there at the velocity of the points; a snap's target is still chosen from the finger's release
+   position); a release without (the finger had stopped, or the touch was
+   lost) leaves the content where the finger was last.
+
    End. slate_scroll_take_end is true once when the motion that began at a release ended by itself, and once for a
    release after a drag that leaves no motion (the final position is the drag's). Not after a press that stopped
    the motion, not after a jump, not after a release without a drag at rest. */
@@ -49,6 +63,8 @@ typedef enum { SLATE_SCROLL_BOTH, SLATE_SCROLL_V, SLATE_SCROLL_H } slate_scroll_
 typedef enum { SLATE_SC_IDLE, SLATE_SC_DRAG, SLATE_SC_FLING, SLATE_SC_SNAP, SLATE_SC_SPRING } slate_sc_state_t;
 
 #define SLATE_SCROLL_POINTS 8
+#define SLATE_SCROLL_RESAMPLE_MIN_US 0
+#define SLATE_SCROLL_RESAMPLE_MAX_US 40000
 
 typedef struct {
     int64_t t_us;
@@ -81,6 +97,11 @@ typedef struct slate_scroll {
     int head;                   /* next slot */
     int snap_max;               /* snap steps a release may travel (slate_scroll_snap_max), 0 = no limit */
     slate_sc_point_t pts[SLATE_SCROLL_POINTS];
+    bool resample;              /* slate_scroll_resample(): the drag is drawn at the frames' times */
+    int64_t rs_t;               /* the latest time resampled in this drag (it never goes back) */
+    int64_t rs_now;             /* the frame time of that resampling (INT64_MIN: none yet) */
+    int32_t rs_age[8];          /* the age of the latest point at the last frames (us), a ring */
+    int rs_n;                   /*   frames recorded in this drag */
 } slate_scroll_t;
 
 void slate_scroll_init(slate_scroll_t *s, slate_scroll_axis_t axis, bool bounce, int snap_x, int snap_y);
@@ -93,6 +114,12 @@ void slate_scroll_limits(slate_scroll_t *s, float view_w, float view_h, float co
 bool slate_scroll_press(slate_scroll_t *s, float x, float y, int64_t t_us);
 /* A point of the drag (after the threshold, decided by the caller); ignored without a press. */
 void slate_scroll_drag(slate_scroll_t *s, float x, float y, int64_t t_us);
+/* Resampling of the drag on or off (see Resampling); a drag in progress keeps the mode it began with. */
+void slate_scroll_resample(slate_scroll_t *s, bool on);
+/* With resampling, during a drag: the drawn position at now_us (see Resampling). true when it changed. */
+bool slate_scroll_drag_at(slate_scroll_t *s, int64_t now_us);
+/* A drag with resampling is under way: the owner calls slate_scroll_drag_at at every frame. */
+bool slate_scroll_resampling(const slate_scroll_t *s);
 /* The finger up: fling, snap or spring, or IDLE. */
 void slate_scroll_release(slate_scroll_t *s, int64_t t_us);
 /* The touch is lost (the finger's Released will not come): a release with velocity 0 (a spring back from past an

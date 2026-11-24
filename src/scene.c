@@ -610,6 +610,9 @@ static void derive(slate_el_t *e)
         e->opaque = e->alpha == 255 && e->u.image.sli && e->u.image.sli->opaque &&
                     (e->u.image.tint == 0 || e->u.image.tint >> 24 == 255);
         break;
+    case SLATE_EL_GROUP:
+        e->opaque = e->alpha == 255 && e->u.g.opq != 0;   /* the app's word (SLATE_PROP_OPAQUE) */
+        break;
     default:
         e->opaque = false;
         break;
@@ -737,6 +740,7 @@ static unsigned prop_kinds(slate_prop_t p)
     case SLATE_PROP_TEXT: case SLATE_PROP_FONT: case SLATE_PROP_ALIGN: case SLATE_PROP_MAX_WIDTH:
         return K(SLATE_EL_TEXT);
     case SLATE_PROP_CLIP: case SLATE_PROP_CACHE: case SLATE_PROP_BLUR: case SLATE_PROP_FLAT:
+    case SLATE_PROP_OPAQUE:
         return K(SLATE_EL_GROUP);
     case SLATE_PROP_SHADOW:
         return K_SHAPE | K(SLATE_EL_GROUP);
@@ -1016,6 +1020,87 @@ static bool arc_change_rect(const slate_el_t *e, const slate_arc_t *old, slate_p
     return true;
 }
 
+/* ---- the ring of a stroked circle ---- */
+
+/* A CIRCLE that draws only its border (no fill, no shadow, nothing drawn through an image above it): a change of its
+   radius, opacity, border or border colour changes only the pixels of the ring before and after, an annulus. */
+static bool ring_only(const slate_el_t *e, slate_prop_t prop)
+{
+    if (e->kind != SLATE_EL_CIRCLE || under_effects(e) || slate_el_has_shadow(e)) {
+        return false;
+    }
+    if (prop != SLATE_PROP_R && prop != SLATE_PROP_OPACITY && prop != SLATE_PROP_BORDER &&
+        prop != SLATE_PROP_BORDER_COLOR) {
+        return false;
+    }
+    const slate_shape_t *c = &e->u.shape;
+    return !c->fill.grad && (c->fill.argb >> 24) == 0 && c->border > 0 && c->r > 0;
+}
+
+static void ring_dirty(slate_el_t *e, float lx, float ly, float ri, float ro, slate_dirty_t *d, int sw, int sh);
+
+/* A CIRCLE filled with one colour (any alpha, no gradient), no shadow, nothing drawn through an image above it: when it
+   moves by less than a quarter of its radius only the pixels near its outline (and its border) change, inside the
+   annulus around the old centre from r - border - the move to r + the move: the inside stays the same colour. */
+static bool disc_move(const slate_el_t *e)
+{
+    if (e->kind != SLATE_EL_CIRCLE || under_effects(e) || slate_el_has_shadow(e)) {
+        return false;
+    }
+    const slate_shape_t *c = &e->u.shape;
+    return !c->fill.grad && c->r > 0;
+}
+
+/* The annulus a move of the disc e by (dx, dy) from the old centre (ox, oy) changes, marked; false: the move is too
+   large for it (the whole boxes are marked instead). */
+static bool disc_move_dirty(slate_el_t *e, float ox, float oy, float dx, float dy, slate_dirty_t *d, int sw, int sh)
+{
+    float m = sqrtf(dx * dx + dy * dy), r = e->u.shape.r, b = e->u.shape.border > 0 ? e->u.shape.border : 0;
+    if (!(m < r * 0.25f)) {
+        return false;
+    }
+    ring_dirty(e, ox, oy, r - b - m - 1.0f, r + m + 1.0f, d, sw, sh);
+    return true;
+}
+
+#define RING_BANDS 6   /* bands per half of the annulus: up to 2 * 2 * RING_BANDS rectangles */
+
+/* Marks the annulus ri..ro around the circle's centre, cut by the ancestors: per horizontal band of rows the two side
+   runs (or one run where the inner circle does not reach the band), each band's rows taken at their widest outer and
+   narrowest inner extent, so the band covers every pixel of the annulus in it. */
+static void ring_dirty(slate_el_t *e, float lx, float ly, float ri, float ro, slate_dirty_t *d, int sw, int sh)
+{
+    float ox, oy;
+    slate_el_parent_origin(e, &ox, &oy);
+    slate_el_place(e, &ox, &oy);
+    float cx = ox + lx, cy = oy + ly;   /* (lx, ly): the centre in the parent's coordinates */
+    ri = ri > 0 ? ri : 0;
+    for (int k = 0; k < RING_BANDS; k++) {
+        /* |dy| from a to b, the band edges at equal angles on the outer circle: thin bands where the ring runs
+           across, tall ones where it runs down (there its runs are narrow) */
+        float a = ro * sinf(1.5707963f * (float)k / RING_BANDS),
+              b = ro * sinf(1.5707963f * (float)(k + 1) / RING_BANDS);
+        float wo = sqrtf(fmx(ro * ro - a * a, 0.0f));                                 /* widest at |dy| = a */
+        float wi = b < ri ? sqrtf(ri * ri - b * b) : 0.0f;                            /* narrowest at |dy| = b */
+        for (int side = -1; side <= 1; side += 2) {
+            float y0 = side < 0 ? cy - b : cy + a, y1 = side < 0 ? cy - a : cy + b;
+            slate_rect_t r = { ifloor(cx - wo) - SLATE_AA_MARGIN, ifloor(y0) - SLATE_AA_MARGIN,
+                               iceil(cx + wo) + SLATE_AA_MARGIN, iceil(y1) + SLATE_AA_MARGIN };
+            if (wi > 2.0f) {   /* two runs, the hole between them left out */
+                slate_rect_t l = r, rr = r;
+                l.x1 = iceil(cx - wi) + SLATE_AA_MARGIN;
+                rr.x0 = ifloor(cx + wi) - SLATE_AA_MARGIN;
+                if (l.x1 < rr.x0) {
+                    dirty(d, through_ancestors(e, l), sw, sh);
+                    dirty(d, through_ancestors(e, rr), sw, sh);
+                    continue;
+                }
+            }
+            dirty(d, through_ancestors(e, r), sw, sh);
+        }
+    }
+}
+
 /* ---- scroll properties ---- */
 
 /* The end of a change of e: stamps, the caches over it, and the screen before (given) and after. */
@@ -1202,6 +1287,10 @@ bool slate_el_set(slate_el_t *e, slate_prop_t prop, const slate_value_t *v, slat
         still = iround(o + *f) == iround(o + v->v.num);
     }
     slate_rect_t before = d && !still ? slate_el_dirty_rect(e) : EMPTY;
+    bool ring = d && !still && ring_only(e, prop) && !hidden_chain(e);
+    bool disc = d && !still && (prop == SLATE_PROP_X || prop == SLATE_PROP_Y) && disc_move(e) && !hidden_chain(e);
+    float disc_ox = e->x, disc_oy = e->y;
+    float ring_ri = ring ? e->u.shape.r - e->u.shape.border : 0, ring_ro = ring ? e->u.shape.r : 0;
     bool own_content = false, own_shadow = false, changed = true;
     uint32_t argb = v->type == SLATE_VAL_COLOR ? v->v.argb : v->type == SLATE_VAL_PAINT ? v->v.paint.argb : 0;
 
@@ -1330,6 +1419,13 @@ bool slate_el_set(slate_el_t *e, slate_prop_t prop, const slate_value_t *v, slat
         changed = e->u.g.flat != v->v.b;
         e->u.g.flat = v->v.b;
         break;
+    case SLATE_PROP_OPAQUE: {
+        int r = v->v.num < 0 ? -1 : iround(v->v.num);
+        uint8_t o = (uint8_t)(r < 0 ? 0 : (r > 254 ? 254 : r) + 1);
+        changed = e->u.g.opq != o;
+        e->u.g.opq = o;
+        break;
+    }
     case SLATE_PROP_BLUR: {
         int b = iround(v->v.num);
         b = b < 0 ? 0 : b > SLATE_BLUR_RADIUS_MAX ? SLATE_BLUR_RADIUS_MAX : b;
@@ -1384,6 +1480,13 @@ bool slate_el_set(slate_el_t *e, slate_prop_t prop, const slate_value_t *v, slat
     }
     if (d && arc_end && !slate_rect_empty(before) && !under_effects(e) && arc_change_rect(e, &arc_old, prop, &part)) {
         dirty(d, part, sw, sh);
+    } else if (disc && !slate_rect_empty(before) &&
+               disc_move_dirty(e, disc_ox, disc_oy, e->x - disc_ox, e->y - disc_oy, d, sw, sh)) {
+        /* marked: the outline's annulus */
+    } else if (ring && !slate_rect_empty(before) && ring_only(e, prop)) {
+        /* the rings before and after: from the smaller inner edge to the larger outer one, with the fringe */
+        ring_dirty(e, e->x, e->y, fmn(ring_ri, e->u.shape.r - e->u.shape.border) - 1.0f, fmx(ring_ro, e->u.shape.r) + 1.0f,
+                   d, sw, sh);
     } else if (d) {
         dirty(d, before, sw, sh);
         dirty(d, slate_el_dirty_rect(e), sw, sh);
@@ -1415,9 +1518,14 @@ void slate_el_move(slate_el_t *e, const slate_value_t *x, const slate_value_t *y
         still = iround(ox + e->x) == iround(ox + x->v.num) && iround(oy + e->y) == iround(oy + y->v.num);
     }
     slate_rect_t before = still ? EMPTY : slate_el_dirty_rect(e);
+    float ox0 = e->x, oy0 = e->y;
+    bool disc = !still && disc_move(e) && !hidden_chain(e) && !slate_rect_empty(before);
     *ok_x = slate_el_set(e, SLATE_PROP_X, x, NULL, sw, sh);
     *ok_y = slate_el_set(e, SLATE_PROP_Y, y, NULL, sw, sh);
     dirty_images(e, d, sw, sh);
+    if (disc && disc_move_dirty(e, ox0, oy0, e->x - ox0, e->y - oy0, d, sw, sh)) {
+        return;
+    }
     if (!still) {
         dirty(d, before, sw, sh);
         dirty(d, slate_el_dirty_rect(e), sw, sh);

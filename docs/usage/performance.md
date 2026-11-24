@@ -18,7 +18,11 @@ next: { label: 'Debug', href: './debug.md' }
    only when their common box costs fewer extra pixels than a separate region (about 1000), so changes far apart
    (a dozen dots moving across the screen) stay small separate regions instead of one large rectangle. A change
    of an `Arc`'s `$from` or `$to` marks only the part of the ring between the old and the new end, with its caps:
-   a gauge that moves by a few degrees redraws a few hundred pixels, not the whole arc. A `RoundRect` or `Circle`
+   a gauge that moves by a few degrees redraws a few hundred pixels, not the whole arc. A change of the radius,
+   opacity, border or border colour of a `Circle` that draws only its border (a ring: no fill, no shadow) marks only
+   the ring before and after, in bands of side runs: a growing ripple redraws its ring, not its whole box. A `Circle`
+   filled with one colour that moves by less than a quarter of its radius marks only the band around its outline
+   (its inside keeps its colour). A `RoundRect` or `Circle`
    with a `$shadow` sits on whole pixels: a move that leaves it on the same pixel changes nothing. A property set
    to the value it already has changes nothing, and `set(x: .., y: ..)` is one move: the box before and the box
    after, not the one in between.
@@ -26,7 +30,9 @@ next: { label: 'Debug', href: './debug.md' }
    bands of rows: while the panel receives one band, the next one is drawn. Bands live in internal RAM; a region
    narrower than the screen takes as many rows as a band buffer holds. What is under the changes is copied from the
    underlay when there is one (see below) instead of being drawn again, except where an opaque element covers it.
-4. Nothing changed, nothing composed: a still screen costs no frame, no band and no wake-up of the compositor.
+4. Nothing changed, nothing composed: a still screen costs no frame, no band and no wake-up of the compositor. The
+   one declared exception is the cursor of a `TextField` with the focus: it blinks twice a second, redrawing only
+   its 2 px rectangle ([Text input](./text-input.md#what-a-field-costs)).
 
 At most one frame per TE pulse: changes made faster than the panel refreshes are merged into the next frame.
 
@@ -58,6 +64,17 @@ between the pulse that starts a frame and the refresh that shows it.
   the next frame then starts at once.
 - Without a TE pin, or with a panel driver that does not tell the order of its refresh, frames are sent as they
   are composed.
+- **Double-buffered panels.** A panel driver can keep two frames (ext-display 1.2, `frames` 2; an RGB panel with
+  `frames: 2`). Slate then writes each frame into the frame the panel does not show and presents it: the panel
+  switches at the end of the frame it is reading, so a frame shows whole however long it took to compose, and Slate
+  does not race the scan. Each frame draws its changes and those of the frame before (the hidden frame missed them),
+  so a small change costs about twice its area; the first frame after the start or after a lost picture is drawn
+  whole twice. A driver that can copy between its frames (ext-display 1.2, `carry`; the MIPI-DSI driver) saves most
+  of that: the changes of the frame before that the frame does not draw again are copied from the frame shown
+  instead of composed, so a small change costs its area plus a copy (the after-start and lost-picture frames are
+  still composed whole twice). The debug line then ends with `carry ...`. The wait for the switch counts as `wait` in the debug line. A frame is never shown half sent: when
+  the switch does not come in time (while the flash is written, for example) the frame is dropped and sent again at
+  the next refresh, and a frame whose present times out stays hidden until the next one shows it.
 
 ## What costs
 
@@ -65,7 +82,7 @@ between the pulse that starts a frame and the refresh that shows it.
 | --- | --- |
 | Opaque fills (a `RoundRect` or `Circle` with an opaque color and opacity 1, a `Canvas`) | Cheapest: whole spans are written as they are; only the anti-aliased edge pixels are blended. Opaque elements also hide what is under them: an element fully covered by an opaque one above it is not drawn at all, nor the background. |
 | Alpha (a color with alpha, `$opacity` below 1) | Every covered pixel is blended with what is under it, and nothing under it can be skipped. |
-| A group with `$opacity` below 1 | Composed apart (in strips, in internal RAM), then blended as a whole. The strips come from a scratch area of internal RAM that the Slate takes when such a group is first drawn, as much as the group needs (3 bytes per pixel of two strips of its width, at most a band's worth: 43 KB on a 360-wide panel), and gives back when no frame has needed all of it for a second, or another scene is shown: the rest of the program, Wi-Fi for one, has that RAM meanwhile. When internal RAM is short it takes less, which means more, smaller strips. |
+| A group with `$opacity` below 1 | Composed apart (in strips, in internal RAM), then blended as a whole. The strips come from a scratch area of internal RAM that the Slate takes when such a group is first drawn, as much as the group needs (3 bytes per pixel of two strips of its width, at most a band's worth: 43 KB on a 360-wide panel), and gives back when no frame has needed all of it for a second, or another scene is shown: the rest of the program, Wi-Fi for one, has that RAM meanwhile. When internal RAM is short it takes less, which means more, smaller strips: it always leaves a block of 8 KB of internal RAM free, for Wi-Fi and DMA, and with less than that it takes none and the group fades flat (each child with the opacity, overlaps show through). |
 | Gradients | A color is computed for every pixel (integer steps and a dither). |
 | `Text` | Proportional to the glyph pixels; anti-aliased fonts (2 or 4 bits per pixel) blend their edges. |
 | Shadows and blur | Expensive to build (a blur of the image), cheap to reuse: they are kept in a cache and rebuilt only when what they depend on changes. |
@@ -73,6 +90,28 @@ between the pulse that starts a frame and the refresh that shows it.
 | `Canvas::dirty()` | The changed rectangle is copied to the compositor; send small rectangles when only a part changed. A canvas lives twice, in PHP memory and in the compositor's (2 bytes per pixel each, at most 2 MB for 1024 x 1024), plus a copy of the rectangle in flight at each `dirty()`. |
 
 So: prefer opaque backgrounds for large areas, keep translucent elements small, and give heavy content a cache.
+
+### Opaque groups
+
+Slate knows which elements are opaque from what they are (a solid fill, an opaque image, a canvas), not from what
+a cached group draws: a card made of an opaque image, a text and a few badges, kept as one image, hides nothing under
+it, and in a `Scroll` over a background that is not one colour its moves are composed. When the content covers the
+group's box, say so with `$opaque`: `true` for the whole box, or the radius of its rounded corners.
+
+```php
+final class Card extends Group
+{
+    public function __construct(int $x, int $y)
+    {
+        parent::__construct($x, $y, 240, 427, cache: true, opaque: 22);   // the card's image: radius 22
+        $this->add(new Image(0, 0, 'card.sli'), new Text(120, 200, 'Espresso', align: Align::Center));
+    }
+}
+```
+
+The compositor then leaves out what is under the box (without the corners) where the card is drawn from its cache,
+and a scroll's move copies the card from the frame shown. It is a promise: Slate does not check it, and where the
+content is not opaque the screen keeps what was there before.
 
 ## Caches
 
@@ -102,7 +141,9 @@ them by fractions of a pixel shifts the image instead of rebuilding it. Elements
 sub-pixel position and anti-aliasing.
 
 The caches together stay under a budget: half of the largest block of external RAM found when the Slate starts,
-at most 2 MB. Past it, the elements that do not fit are drawn directly, and a group drawn that way loses its
+at most 2 MB, or twice the underlay when the screen is larger than about 1024 x 512 (1280 x 720: at most 3.5 MB,
+since the underlay alone takes 1.76 MB of it). The external RAM left outside PHP decides how much of that cap a
+board gets: on the ESP32 SDK, raise `firmware-reserve` to give the caches more room. Past it, the elements that do not fit are drawn directly, and a group drawn that way loses its
 blur and shadow until memory frees up. On a board without PSRAM the budget is 0: nothing is cached, shadows and
 group blur are not drawn, and internal RAM stays free for the bands, Wi-Fi and DMA. Images are outside this budget but
 in the same external RAM, the part the SDK leaves outside PHP (on the esp32 SDK, the `firmware-reserve` option):
@@ -160,6 +201,11 @@ every frame. The pixels are the same as when everything is drawn.
 
 - It is made piece by piece, from the parts the frames draw anyway, so it adds no slow frame.
 - A change to one of those bottom elements, another scene or another background color starts it again.
+- An element animated only by tweens with `$fps` (a glow that breathes in steps, see
+  [Animations](./animations.md#animate)) stays in it, with everything above it, in spite of its changes (up to 16
+  such elements): a step gives up only that element's area in the underlay, drawn again with the frame that
+  composes the step. Without steps the element would end the run at its first change, and every still element
+  above it (a dial, labels) would be drawn again wherever something moves over it, in every frame.
 - It is made only when the bottom holds something that costs more to draw than to copy (a gradient, an `Arc`,
   a `Line`, `Text`, a border); a plain colored background is drawn directly.
 - It takes 2 bytes per pixel of the screen (about 270 KB on a 360 x 360 panel) from the caches' budget, and it
@@ -399,6 +445,245 @@ built by a timer and delivered through the same path as the touch screen's, two 
   and compositor).
 - **Firmware.** The controls and the theme take about 54 KB of flash (55 056 bytes: the same script built with
   `slate-controls` at `true` and at `false`); see [Effects and build options](./effects-and-options.md#build-options).
+
+## Controls, part 2
+
+Measured the same way on the pages of the `06-display/slate-controls-2` example (ScreenShape::Round, 360 x 360),
+with touch events built by a timer and delivered through the same path as the touch screen's, two sessions:
+
+| Scene | Frames |
+| --- | --- |
+| A `Stepper` key held (the repeat, the value and the pressed look) | 9.4 ms a frame (composing 2.3 ms), one frame per step |
+| A vertical `Stepper` in a `Dialog`, held or dragged | 8.2 to 10.1 ms (composing 1.7 to 2.1 ms) |
+| A `SlideButton` at rest with its hint (the chevrons and the shine band) | 60 per second, 12.2 ms (composing 4.4 ms) |
+| The knob dragged | 12.2 ms (composing 9.8 ms) |
+| A `HoldButton` filling | 60 per second, 12.0 ms (composing 4.9 ms) |
+| The round keyboard fading in or out (200 ms) | 37 to 38 ms a frame on average (44 at most); the first opening 43 ms (51 at most) |
+| Typing on the round keyboard (a key every 260 ms) | 7.4 ms a frame (composing 2.3 ms) |
+| The cursor blinking, nothing else changing | 2 frames per second of 42 pixels (the 2 x 21 px cursor), 4.3 ms each |
+
+- **From the key to the character.** From the release of a key (the event sent) to the end of the frame that
+  draws the character: 20 ms (median, 10 to 29 ms), that is the routing, at most one refresh of waiting and the
+  frame. `onChange()` of the field runs 2.1 ms after the release. The time the touch controller takes to report the
+  finger comes before it.
+- **The round keyboard's fade is the expensive moment.** It covers the whole screen. Its group is flat, like a
+  `Dialog`'s panel: each part is drawn with its own opacity times the group's, instead of the whole keyboard being
+  composed apart at every frame. That gives 37 to 38 ms a frame, against 62 to 64 ms for a group composed apart;
+  while it fades, the parts show through each other. The rest of the time it costs what the keys that change cost. A
+  `CACHE` on the keyboard's group was measured and is not used: every keystroke and every blink of the cursor
+  recomposes the whole screen (80 ms a frame, 100 ms from the key to the character), with about 150 KB more of
+  external RAM held.
+- **A still field costs two small frames a second.** With the focus, the cursor wakes the compositor twice a
+  second (its task wakes 6 times a second: the change, the panel's refresh, the touch table, which is built again
+  after each blink in 0.3 ms); each frame draws only the cursor. Without the focus a field costs nothing.
+- **Memory.** The keyboard takes about 26 KB of external RAM at its first opening (no internal RAM) and keeps it
+  until the Slate stops. Its fade, being flat, is not composed apart and takes no scratch strips of internal RAM.
+  Per control, PHP and external RAM (10 of each made and shown, two rounds):
+
+  | Made with | PHP | Compositor, about |
+  | --- | --- | --- |
+  | `Button` (for comparison) | 756 to 761 B | 160 B |
+  | `HoldButton` | 756 to 761 B | 250 B |
+  | `SlideButton` | 788 B | 38 KB with `$hint` (the knob's glow and the shine band are cached images), 10 KB without |
+  | `Stepper`, horizontal / vertical | 884 / 948 B | under 1 KB |
+  | `Card` | 612 B | under 1 KB; with `shadow: true` 6 to 11 KB (the shadow's image, by size) |
+  | `TextField`, w 200 | 988 to 1040 B | 1 to 3 KB |
+
+  Keep the number of `SlideButton`s on a screen small: each holds its own images.
+- **Firmware.** ext-slate 1.4.0 is about 49 KB larger than 1.3.0 with the controls built (50 048 bytes, the same
+  script); the theme, the controls and the keyboard take about 104 KB in all (106 208 bytes: the same script built
+  with `slate-controls` at `true` and at `false`). A scene without the new controls does no more work per frame:
+  the busy scene, with the board cold, composes in 12.9 ms with 1.4.0 and 13.1 ms with 1.3.0 (55 frames per second
+  with both, four runs of each, alternated).
+
+## Large panels (1024 x 600, RGB)
+
+Measured on the Waveshare ESP32-S3-Touch-LCD-5B: a 1024 x 600 parallel RGB panel (`php-baremetal/esp32-display-rgb`)
+refreshed at 29.8 Hz (33.5 ms; a pixel clock of 26 MHz), a GT911 touch controller, an ESP32-S3 at 240 MHz
+with 8 MB of octal PSRAM at 80 MHz, the flash in QIO mode, `slate-debug` on. The board file gives the panel **two framebuffers** (`frames: 2`)
+and a bounce buffer of **6 rows**. `firmware-reserve` stays at its default: the SDK reserves the 2400 KB of the
+framebuffers on top of it. The panel scans its framebuffer in PSRAM by itself. Slate writes each frame into the
+framebuffer the panel does not show and presents it; the panel switches at the end of the frame it is reading.
+29.8 frames per second is the ceiling.
+
+The highest pixel clock that loses no refill of the bounce buffer on this board, measured, is 26.67 MHz (30.58 Hz).
+At 28 MHz (32.1 Hz) the first full-screen frame after the start loses one; at 31.5 MHz (36.1 Hz) page pushes and
+dialogs lose them and lines show on the panel. The board file uses 26 MHz, a little under that ceiling, to keep a
+margin: 0 refills lost in every run below. Before, it used 21 MHz (24.08 Hz, 41.5 ms); the figures marked "at
+24.08 Hz" below were measured there, those marked "at 30.58 Hz" at the ceiling.
+
+The `06-display/slate-controls-wide` example on a tour that never ends (a step every 1.5 s: push to page 2, open
+"Power off?", close it, push to page 3, to the Motion page and to page 1, open "Language", close it), 120 s, two
+frames, no Wi-Fi:
+
+| | Frames per second: page push / dialog / whole tour | Frame time, median / worst | Composing / waiting, median | Spare CPU lost on a still screen | CPU busy on the tour, core 0 / core 1 |
+| --- | --- | --- | --- | --- | --- |
+| 29.8 Hz (the board's default) | 6 / 3 to 4 / 7.3 | 66 / 100 ms | 31 / 27 ms | 11.3 % of core 1 | 19 % / 29 % |
+| 30.58 Hz (the measured ceiling), for comparison | 6 / 3 to 4 / 7.5 | 64 / 98 ms | 29 / 24 ms | 11.6 % of core 1 | 19 % / 31 % |
+| 24.08 Hz, for comparison | 5 / 4 / 6.7 | 75 / 124 ms | 28 / 34 ms | 9.8 % of core 1 | 18 % / 24 % |
+
+Per step at 29.8 Hz (24.08 Hz in brackets): a page push 62 ms a frame (72), composing 23 ms in both; a dialog
+opening 93 ms (91), composing 79 ms; a dialog closing 86 ms (82), composing 66 ms. At 30.58 Hz the same steps took
+62, 91 and 84 ms. A faster refresh shortens the
+wait for the switch, not the composing, so it helps the frames that wait (page pushes, the Motion page) and not
+the dialogs, whose composing (about 80 ms) sets their pace. The core 1 pays for it: the bounce buffer is
+refilled 24 % more often than at 24.08 Hz.
+
+One frame against two, measured at 24.08 Hz on the tour without the Motion page (90 s per run, two runs of each
+variant taken in turn; they agree to within 1 ms):
+
+| | Frames per second: page push / dialog / whole tour | Frame time, median / worst | Composing / waiting, median | Spare CPU lost on a still screen | CPU busy on the tour, core 0 / core 1 |
+| --- | --- | --- | --- | --- | --- |
+| Two frames | 5 / 4 / 4.0 | 92 / 134 ms | 66 / 35 ms | 9.8 % of core 1 | 17 % / 24 % |
+| One frame (`"board-overrides": {"display": {"frames": 1}}`) | 8 / 4 to 5 / 5.0 | 73 / 100 ms | 68 / 7 ms | 9.8 % of core 1 | 21 % / 24 % |
+
+Per step, two frames against one: a page push 75 against 46 ms a frame (composing 26 ms in both), a dialog opening
+111 against 81 ms (composing 86 and 79 ms), a dialog closing 104 against 78 ms.
+
+The busy scene above (without the IMU and Wi-Fi), centred at its 360 x 360 size, 40 s:
+
+| | Frames per second | Frame time, median / worst | Composing, median / worst second | CPU busy, core 0 / core 1 |
+| --- | --- | --- | --- | --- |
+| Two frames, 29.8 Hz (the board's default) | 29.3 | 30.9 / 66.6 ms | 22.5 / 51.8 ms | 76 % / 46 % |
+| Two frames, 30.58 Hz (the measured ceiling) | 30.1 | 30.1 / 64.3 ms | 22.6 / 52.7 ms | 78 % / 47 % |
+| Two frames, 24.08 Hz | 24.0 | 38.5 / 92.8 ms | 24.6 / 62.9 ms | 67 % / 40 % |
+| One frame, 24.08 Hz | 24.1 | 35.6 / 80.2 ms | 22.7 / 68.8 ms | 65 % / 39 % |
+| For reference, an earlier measurement: one frame, 24.08 Hz, bounce buffer of 10 rows, flash in DIO mode | 24.1 | 36.4 to 36.9 ms / - | 26 to 28 / 73 ms | 79 % / 61 % |
+
+The CPU figures count the turns of the idle tasks' loop, so the time of the interrupts is in them.
+
+- **Composing costs the same with two frames**; the difference is in the wait (below). Two frames cost no CPU: the
+  still screen takes the same share of both cores, the busy scene about the same.
+- **The bounce buffer's interrupt stays on core 1**, PHP's core: 11.3 % of it on a still screen with 6 rows at
+  29.8 Hz (11.6 % at 30.58 Hz, 9.8 % at 24.08 Hz, 9.5 % there with 10 rows). Measured with the interrupt on
+  core 0 (Slate's core, one frame, 10 rows, at 24.08 Hz), it took its 9 % from the compositor: composing a frame of the busy scene went from
+  27 to 34 ms (median) and the worst frame from 73 to 95 ms.
+- **No bounce buffer** (`"bounce-rows": 0`) costs under 1 % of core 1, but `frames: 2` needs a bounce buffer: the
+  driver refuses the pair.
+- **Composing costs more than on a 360 x 360 panel**: 23 ms for 4 % of the screen in 11 regions, against 13 ms for
+  16 % on the round panel. A band is 10 rows of 1024 pixels (two bands take 40 KB of internal RAM; 20 rows do not
+  fit), and the panel's DMA reads its 1.2 MB framebuffer from PSRAM 29.8 times a second while the compositor reads
+  the elements there.
+- **Full-screen times**, measured with one frame at 24.08 Hz (the `slate-bench` scenes at 1024 x 600): one opaque
+  fill 36.9 ms (composing 16.8), a full-screen fill at half alpha over another 58 ms, a `LinearGradient` 37 ms, a
+  circle of radius 300 with a `RadialGradient` 94 ms, 28 lines of `Text` 56 ms, an `Arc` of radius 260 37 to 45 ms, a
+  400 x 400 `RoundRect` with a shadow 57 ms (the first frame), a full-screen `Group` at opacity 0.6 250 ms. With two
+  frames a full-screen frame takes a scan longer (below).
+- **PSRAM at 120 MHz** was not built: with the flash at 80 MHz ESP-IDF 6.1 has no timing table for it
+  (`MSPI_TIMING_FLASH_CONFIG_TABLE_CORE_CLK_240M_MODULE_CLK_80M_STR_MODE` undeclared); with the flash at 120 MHz too,
+  the build stops on the warnings of the flash's high-performance mode.
+
+**Small changes run at the panel's rate.** The example's Motion page (a loading ring turning, a knob going back
+and forth, a bar filling, a counter written by PHP at each refresh through `onVsync()`) changes about 2.5 % of the
+screen per frame; Slate composes about 5 % in 5 regions (with two frames, the changes of this frame and of the one
+before). Measured for 60 s with two frames, no Wi-Fi: **29.8 frames per second** (every refresh), a frame 32.0 ms
+from its start to the switch, of which composing 6.7 ms (9.2 at worst) and waiting for the switch 25.3 ms; no
+refill of the panel lost; core 0 24 % busy, core 1 28 % (the bounce buffer's interrupt and the PHP listener). At
+30.58 Hz the same page ran at 30.6 frames per second, at 24.08 Hz at 24.1 with core 1 21 % busy. On the tour the
+push into the Motion page runs at page-push speed and the page then runs at 29.8 again. The limit is the
+size of a frame, not the number of things moving: keep what changes in a frame well under 10 % of the screen and
+it keeps the panel's pace.
+
+### Why two frames
+
+With one framebuffer the panel reads the frame while Slate writes it. A frame that takes longer than a scan shows
+half drawn: a dialog rising over the whole screen composes in 80 to 97 ms, more than two scans of 33.5 ms, so the
+panel shows its top half new and its bottom half old, with a horizontal line between them, and a page push shows
+half of the old page and half of the new one. With two framebuffers the panel only ever shows whole frames: those
+lines and half pages are gone (checked by eye on the tour, with Wi-Fi connected; with one frame they come back).
+
+The cost:
+
+- **One frame of delay**: a frame shows at the switch after it is presented, not while it is written.
+- **The wait for the switch.** Slate cannot write the next frame until the panel has switched away from the
+  framebuffer it needs, which happens at the end of a scan. Slate counts this time in `wait`. A full-screen frame
+  (composing, plus copying 1.2 MB of bands into PSRAM) that ends after the start of a scan waits for the next one:
+  a page push lands at two scans (62 ms; at 24.08 Hz 75 ms, against 46 ms with one frame there), about 6 frames
+  per second. Small frames do not
+  notice it: a frame that changes 4 % of the screen takes 1.6 ms, of which 0.6 ms waiting.
+- **Twice the area of a small change.** The hidden framebuffer is two frames old, so Slate draws the dirty regions of
+  this frame and of the one before.
+- **1200 KB more PSRAM**, taken from `memory_limit` (4608 KB with one frame, 3328 KB with two).
+
+With two frames Slate does not race the scan: the frame shows whole at the switch.
+
+### Memory
+
+Free memory at the steps of the tour, with the board as it is (Wi-Fi buffers in PSRAM, below); internal RAM /
+PSRAM. The pixel clock does not change them (two frames at 24.08 Hz: within 4 KB of the same):
+
+| | Two frames (`memory_limit` 3328 KB) | One frame (`memory_limit` 4608 KB), at 24.08 Hz |
+| --- | --- | --- |
+| PHP starts, before the panel | 135 KB / 3467 KB | 135 KB / 2187 KB |
+| After `Slate::onboard()` (the panel with its bounce buffer of 2 x 12 KB; Slate with two bands of 10 rows, 2 x 20 KB, its task and state) | 43 KB / 1060 KB | 44 KB / 980 KB |
+| The first page shown | 43 KB / 992 KB | 44 KB / 916 KB |
+| Wi-Fi started | 12 KB / 965 KB | 13 KB / 886 KB |
+| Wi-Fi online, lowest on the tour | 8 KB / 654 KB (largest block 640 KB) | 9 KB / 562 KB (largest block 544 KB) |
+
+About 7.5 KB of the internal RAM left at the lowest is RTC memory, which DMA cannot use. The PSRAM left to the
+program is about the same with one frame and with two: the SDK reserves the framebuffers apart, and the second one
+comes out of `memory_limit`. The state for two frames costs Slate about 1.1 KB of internal RAM.
+
+- **Slate's caches** get a budget of half of the largest PSRAM block. The underlay (2 bytes per pixel, 1.2 MB here)
+  never fits in it: on this panel every frame draws the background under its changes. A plain colour background
+  costs nothing more; a full-screen gradient is drawn again under every change.
+- **Slate tries internal RAM first** for some of its buffers (30 KB and 15 KB when a dialog opens, about 13 KB on the
+  brew page). With Wi-Fi online they do not fit and Slate takes PSRAM instead, without an error and with the same
+  frame times.
+- **The `06-display/slate-controls-wide` example** (three pages of controls on plain backgrounds; its Motion page
+  caches nothing) holds 130 to 153 KB of caches (its dialogs' panels and the pages kept). A page that pushes in runs at
+  about 6 frames per second with two frames (at 24.08 Hz 5, and 8 with one frame: the whole screen changes in every
+  frame); a `Dialog` rising over the whole screen at 3 to 4 frames per second (its mask covers the screen). The brew
+  page (a ring of radius 150, a bar and a spinner) ran at 24 frames per second with one frame at 24.08 Hz, 12 to
+  20 ms a frame (composing 6 to 9 ms).
+
+### Wi-Fi next to Slate
+
+Wi-Fi needs internal RAM that DMA can reach, and the panel's bounce buffer and Slate's bands take most of it. With
+ESP-IDF's defaults Wi-Fi's start fails next to a running Slate (`ESP_ERR_NO_MEM`), with one frame or two. The board
+file therefore sets two keys of its `network` block (see the SDK's Wi-Fi page, "Memory"):
+
+- `"buffers": "psram"`: Wi-Fi and lwIP allocate in PSRAM first (the start log prints `WiFi/LWIP prefer SPIRAM`).
+- `"static-buffers": 4`: 4 static receive buffers, 4 static transmit buffers and a block-ack window of 4 (ESP-IDF
+  would use 16 of each in this mode; those buffers stay in internal RAM). 6 of each still fails.
+
+With both, Wi-Fi starts 2 s after the first page, connects in 3 to 8 s and stays online for the whole tour, with
+either number of frames; it takes about 26 KB of internal RAM, and about 8 KB stay free (table above). The tour (the
+three pages of controls and the two dialogs, without the Motion page) runs as without Wi-Fi: 4.6 frames per second
+with two frames (median 86 ms; at 24.08 Hz 4.3, median 92 to 99 ms), 5.6 with one at 24.08 Hz (median 66 ms), and
+no refill of the panel lost in 120 s. Once per start, while the station associates, one frame took 0.29 to 0.45 s
+with two frames (composing time, not a wait; not seen with one frame). Fewer buffers mean less room for bursts of
+incoming data and lower throughput for large transfers such as an OTA image; the throughput was not measured.
+
+### Measuring memory while the panel runs
+
+The panel needs its interrupt on core 1 every 316 µs (a bounce buffer of 6 rows at 26 MHz) to refill the bounce
+buffer.
+Anything that keeps the interrupts of core 1 off for longer makes the panel lose refills; ESP-IDF restarts the scan
+at the next vsync, and when the vsync itself runs late the restart happens in the middle of the screen and the
+picture drops by up to about 115 rows for a frame or more. Before esp32-sys-hal 1.0.3, `sys_psram_largest_free()`
+walked every block of the PSRAM heap with the heap's lock held: 7 to 17 ms with the interrupts of PHP's core off on
+a running Slate, and the picture dropped by about a quarter whenever a script measured memory. It now finds the
+size by trying allocations, each holding the lock for microseconds: 0.15 to 0.45 ms in all, and no refill lost in
+120 s of the tour measuring every 5 s. The same holds for any C code of your own on core 1: a long critical section
+there shows on the panel.
+
+### Writing to flash
+
+A flash write stops the caches of both cores: code and PSRAM cannot be read until it ends. Writing 64 values of
+3.8 KB with ext-store (NVS, two keys in turn, so that its pages are written and erased) takes 2.7 s, 53 ms at most
+for one write; PHP waits through it, and the tearing bench ran at 20 frames per second instead of 24 in that second
+(one frame, at 24.08 Hz). The panel's interrupt stops too, so the picture can show a disturbance during the write.
+
+With two framebuffers the switch waits for the panel's frame; during a flash write the panel's interrupt stops, so
+a frame presented then shows after the write (a write longer than 2 s fails the panel: the driver's timeout). Slate
+counts the timeout as a failed push and tries again at its next frame, so while writes follow one another without
+a break it shows about one frame every 2 s (0.5 frames per second); its commands are still applied between frames.
+
+`CONFIG_SPIRAM_XIP_FROM_PSRAM` (code and read-only data copied to PSRAM, so that a flash write no longer stops them)
+was measured and does not fit here: it takes 747 KB of PSRAM (1193 KB free after the start instead of 1940 KB, with
+one frame) and 191 ms more at boot, and the panel's framebuffer could then not be allocated
+(`no mem for frame buffer`).
 
 ## Measuring
 

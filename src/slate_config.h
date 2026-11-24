@@ -44,4 +44,16 @@
 /* The graphics layer's blur: the blur effect, and the alpha-only blur that makes a shadow. */
 #define SLATE_GFX_BLUR (SLATE_HAS_BLUR || SLATE_HAS_SHADOWS)
 
+/* Internal RAM the compositor's scratch leaves free (engine.c, ext_scratch): a scratch block is kept only when a
+   block of this many bytes is still free beside it, else a smaller one is tried, then none (a group's fade is then
+   flat, and a shadow or blur is built in external RAM). 8 KB: on Waveshare ESP32-S3-Touch-LCD-5B with Wi-Fi up, the
+   free internal RAM is in blocks of 13 KB at most, so a larger floor left Slate without scratch at every dialog,
+   and the shadows built in PSRAM then cost the RGB panel a bounce refill each time (22 in two minutes); with 8 KB
+   none was lost and the lowest DMA-capable free RAM was 10.7 KB, at Wi-Fi's association (1.3 KB before the floor,
+   the 8 KB main task stack and mbedTLS in PSRAM). It is also more than the ESP32-S3's RTC
+   heap holds in one block, so the block left is DMA-capable. 0: no floor. */
+#ifndef SLATE_SCRATCH_FLOOR
+#define SLATE_SCRATCH_FLOOR 8192
+#endif
+
 #endif

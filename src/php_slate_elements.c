@@ -29,7 +29,8 @@
  * `public bool $touchable = true;`). $touchable becomes a SET of TOUCHABLE that is true also while the element has a
  * callback of on(); $hitPad a SET of HIT_PAD; $holdMs stays in PHP (php_slate_touch.c reads it at a Press). None is
  * animatable. The methods onPress()..onCancel() are empty here, for subclasses to override; on() and off() keep the
- * callbacks (php_slate_touch.c).
+ * callbacks (php_slate_touch.c). A Card (php_slate_ctl_card.c) changes its own $touchable at on() and off() of Tap
+ * (sl_card_tap_changed) until the code writes it (sl_card_touch_written).
  *
  * A Scroll's own properties do not all become SETs: $axis, $bounce, $snapX, $snapY, $snapMax and $indicators are its
  * set-up (a SCROLL CONFIG with all of them), $scrollX and $scrollY its position (a SCROLL JUMP: a SET would be
@@ -55,6 +56,7 @@
 #include "zend_smart_str.h"
 #include "ext/spl/spl_exceptions.h"
 
+#include "controls.h"
 #include "display_font.h"
 #include "php_slate.h"
 #include "raster.h"
@@ -102,6 +104,7 @@ typedef enum {
     PT_TOUCH,     /* bool, $touchable: TOUCHABLE is sent true also while the element has a callback */
     PT_HITPAD,    /* int, 0..SLATE_HIT_PAD_MAX */
     PT_HOLDMS,    /* int, 0..10000 (PHP only) */
+    PT_OPAQUE,    /* bool|int, a group's $opaque: false nothing said, true its box, 0..254 its box with those corners */
 #if SLATE_HAS_CONTROLS
     PT_ENABLED,   /* bool, a control's $enabled: OPACITY and TOUCHABLE sent again (prop unused) */
     PT_CTLSIZE,   /* int|float, $w / $h of a Slate control: the size laid out, read-only */
@@ -146,9 +149,10 @@ static const sl_pdef_t group_defs[] = {
     { "cache", SLATE_PROP_CACHE, PT_BOOL, HOW_SET },
     { "blur", SLATE_PROP_BLUR, PT_BLUR, HOW_SET },
     { "shadow", SLATE_PROP_SHADOW, PT_SHADOW, HOW_SET },
+    { "opaque", SLATE_PROP_OPAQUE, PT_OPAQUE, HOW_SET },
 };
-/* Group's six first (the class declares only the others: it inherits those) */
-#define SCROLL_INHERITED 6
+/* Group's seven first (the class declares only the others: it inherits those) */
+#define SCROLL_INHERITED 7
 static const sl_pdef_t scroll_defs[] = {
     { "w", SLATE_PROP_W, PT_VIEW, HOW_SET },
     { "h", SLATE_PROP_H, PT_VIEW, HOW_SET },
@@ -156,6 +160,7 @@ static const sl_pdef_t scroll_defs[] = {
     { "cache", SLATE_PROP_CACHE, PT_BOOL, HOW_SET },
     { "blur", SLATE_PROP_BLUR, PT_BLUR, HOW_SET },
     { "shadow", SLATE_PROP_SHADOW, PT_SHADOW, HOW_SET },
+    { "opaque", SLATE_PROP_OPAQUE, PT_OPAQUE, HOW_SET },
     { "contentW", SLATE_PROP_CONTENT_W, PT_PIXELS, HOW_SET },
     { "contentH", SLATE_PROP_CONTENT_H, PT_PIXELS, HOW_SET },
     { "axis", SLATE_PROP_SCROLL, PT_AXIS, HOW_CONFIG },
@@ -221,6 +226,7 @@ static const sl_pdef_t control_defs[] = {
     { "cache", SLATE_PROP_CACHE, PT_BOOL, HOW_SET },
     { "blur", SLATE_PROP_BLUR, PT_BLUR, HOW_SET },
     { "shadow", SLATE_PROP_SHADOW, PT_SHADOW, HOW_SET },
+    { "opaque", SLATE_PROP_OPAQUE, PT_OPAQUE, HOW_SET },
     { "enabled", SLATE_PROP_TOUCHABLE, PT_ENABLED, HOW_NONE },   /* prop unused */
 };
 /* Slate's controls: the same with $w and $h the size laid out (sent, never written by PHP) */
@@ -231,6 +237,7 @@ static const sl_pdef_t ctl_defs[] = {
     { "cache", SLATE_PROP_CACHE, PT_BOOL, HOW_SET },
     { "blur", SLATE_PROP_BLUR, PT_BLUR, HOW_SET },
     { "shadow", SLATE_PROP_SHADOW, PT_SHADOW, HOW_SET },
+    { "opaque", SLATE_PROP_OPAQUE, PT_OPAQUE, HOW_SET },
     { "enabled", SLATE_PROP_TOUCHABLE, PT_ENABLED, HOW_NONE },   /* prop unused */
 };
 #endif
@@ -267,7 +274,9 @@ static const uint8_t s_kind[SL_BASE_COUNT + 1] = {
     [SL_CONTROL] = SLATE_EL_GROUP, [SL_BUTTON] = SLATE_EL_GROUP, [SL_TOGGLE] = SLATE_EL_GROUP,
     [SL_SLIDER] = SLATE_EL_GROUP, [SL_CHOICE] = SLATE_EL_GROUP, [SL_SETTING_ROW] = SLATE_EL_GROUP,
     [SL_DIALOG] = SLATE_EL_GROUP, [SL_PROGRESS_RING] = SLATE_EL_GROUP, [SL_PROGRESS_BAR] = SLATE_EL_GROUP,
-    [SL_SPINNER] = SLATE_EL_GROUP, [SL_STEP_LIST] = SLATE_EL_GROUP, [SL_BASE_COUNT] = SLATE_EL_GROUP,
+    [SL_SPINNER] = SLATE_EL_GROUP, [SL_STEP_LIST] = SLATE_EL_GROUP, [SL_HOLD_BUTTON] = SLATE_EL_GROUP,
+    [SL_SLIDE_BUTTON] = SLATE_EL_GROUP, [SL_STEPPER] = SLATE_EL_GROUP, [SL_CARD] = SLATE_EL_GROUP,
+    [SL_TEXT_FIELD] = SLATE_EL_GROUP, [SL_BASE_COUNT] = SLATE_EL_GROUP,
 };
 
 static zend_string *s_gradient_name, *s_shadow_name, *s_caps_name, *s_align_name, *s_axis_name;
@@ -536,6 +545,20 @@ static bool to_value(sl_obj_t *o, const sl_prop_t *p, zval *v, slate_value_t *ou
     case PT_TOUCH:
         *out = slate_v_bool((Z_TYPE_P(v) == IS_TRUE || sl_touch_has_cb(o)) && (!SL_CTL(o) || sl_ctl_enabled(o)));
         return true;
+    case PT_OPAQUE:
+        if (Z_TYPE_P(v) == IS_FALSE || Z_TYPE_P(v) == IS_TRUE) {
+            *out = slate_v_num(Z_TYPE_P(v) == IS_TRUE ? 0.0f : -1.0f);
+            return true;
+        }
+        if (!num_in(v, 0, 254, &d)) {
+            if (check) {
+                bad_value(o, p, "must be a bool or a corner radius between 0 and 254");
+                return false;
+            }
+            d = -1;
+        }
+        *out = slate_v_num((float)d);
+        return true;
     case PT_HITPAD:
         if (!num_in(v, 0, SLATE_HIT_PAD_MAX, &d)) {
             if (check) {
@@ -547,6 +570,16 @@ static bool to_value(sl_obj_t *o, const sl_prop_t *p, zval *v, slate_value_t *ou
         *out = slate_v_num((float)d);
         return true;
     case PT_HOLDMS:
+#if SLATE_HAS_CONTROLS
+        if (o->base == SL_HOLD_BUTTON) {   /* HoldButton::$holdMs: also the time of its fill */
+            if (!num_in(v, SLATE_CTL_HOLD_MIN, SLATE_CTL_HOLD_MAX, &d) && check) {
+                bad_value(o, p, "must be between 200 and 10000");
+                return false;
+            }
+            *out = slate_v_num(0);   /* never sent */
+            return true;
+        }
+#endif
         if (!num_in(v, 0, HOLD_MS_MAX, &d) && check) {
             bad_value(o, p, "must be between 0 and 10000");
             return false;
@@ -619,7 +652,18 @@ bool sl_realized(const sl_obj_t *o)
 
 static bool push_set(sl_obj_t *o, const sl_prop_t *p, const slate_value_t *v)
 {
-    slate_cmd_t c = { .kind = SLATE_CMD_SET, .id = o->id, .prop = p->def->prop, .v = *v };
+    uint32_t id = o->id;
+#if SLATE_HAS_CONTROLS
+    if (o->base == SL_CARD && p->def->prop == SLATE_PROP_SHADOW) {
+        /* a Card's $shadow is its background's (outside its content's clip); none before its parts are realized:
+           the card's realization sends it then */
+        id = sl_card_shadow_part(o);
+        if (!id) {
+            return true;
+        }
+    }
+#endif
+    slate_cmd_t c = { .kind = SLATE_CMD_SET, .id = id, .prop = p->def->prop, .v = *v };
     return sl_push(&c);
 }
 
@@ -680,6 +724,9 @@ static zend_result sl_assign(sl_obj_t *o, const sl_prop_t *p, zval *value)
         ZVAL_COPY_VALUE(slot, &old);
         zval_ptr_dtor(&tmp);
         return FAILURE;
+    }
+    if (p->def->type == PT_TOUCH) {
+        sl_card_touch_written(o);   /* a Card: the code's value wins over its actions from now on */
     }
     /* The same value again (the same number, string or enum case, or the same gradient or shadow object, which are
        immutable) changes nothing: no SET, so nothing is redrawn and the compositor is not woken. Not for an element
@@ -898,6 +945,9 @@ static int base_of(zend_class_entry *ce)
 static void default_of(int base, const sl_pdef_t *d, zval *out)
 {
     switch ((sl_ptype_t)d->type) {
+    case PT_OPAQUE:
+        ZVAL_FALSE(out);
+        return;
     case PT_BOOL:
         ZVAL_BOOL(out, d->prop == SLATE_PROP_VISIBLE || d->how == HOW_CONFIG);   /* a Scroll's bounce, indicators */
         return;
@@ -1029,6 +1079,9 @@ bool sl_realize(sl_obj_t *o)
         to_value(o, p, prop_slot(o, p), &v, &grad, false);
         if ((p->def->type == PT_TOUCH && !v.v.b) || (p->def->type == PT_HITPAD && v.v.num == 0)) {
             continue;   /* the engine's default after NEW: no command for an element that takes no touch */
+        }
+        if (p->def->type == PT_OPAQUE && v.v.num < 0) {
+            continue;   /* the engine's default after NEW: nothing said */
         }
 #if SLATE_HAS_CONTROLS
         if (p->def->type == PT_CTLSIZE && (o->base == SL_PROGRESS_RING || o->base == SL_SPINNER)) {
@@ -1371,7 +1424,8 @@ static const char *const circle_args[] = { "x", "y", "r", "fill", "border", "bor
 static const char *const arc_args[] = { "x", "y", "r", "from", "to", "width", "color", "caps" };
 static const char *const line_args[] = { "x", "y", "x1", "y1", "width", "color", "caps" };
 static const char *const text_args[] = { "x", "y", "text", "font", "color", "align", "maxWidth" };
-static const char *const group_args[] = { "x", "y", "w", "h", "opacity", "clip", "cache", "blur", "shadow" };
+static const char *const group_args[] = { "x", "y", "w", "h", "opacity", "clip", "cache", "blur", "shadow",
+                                          "opaque" };
 static const char *const canvas_args[] = { "x", "y", "w", "h" };
 static const char *const image_args[] = { "x", "y", "src", "opacity" };
 static const char *const scroll_args[] = { "x", "y", "w", "h", "axis", "bounce", "snapX", "snapY", "snapMax",
@@ -1404,7 +1458,7 @@ PHP_METHOD(SlateText, __construct)
 
 PHP_METHOD(SlateGroup, __construct)
 {
-    construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, group_args, 0, 9);
+    construct(INTERNAL_FUNCTION_PARAM_PASSTHRU, group_args, 0, 10);
 }
 
 PHP_METHOD(SlateCanvas, __construct)
@@ -1513,8 +1567,15 @@ PHP_METHOD(SlateElement, on)
     sl_anim_flush();
     sl_obj_t *o = sl_obj(Z_OBJ_P(ZEND_THIS));
     bool was = sl_touch_has_cb(o);
-    sl_touch_set_cb(o, sl_touch_kind_of(type), fn);
+    int kind = sl_touch_kind_of(type);
+    sl_touch_set_cb(o, kind, fn);
     sl_touch_note(o);
+    if (kind == SL_TOUCH_TAP) {
+        sl_card_tap_changed(o, true);   /* a Card with an action becomes touchable */
+        if (EG(exception)) {
+            RETURN_THROWS();
+        }
+    }
     if (!was && !slot_true(o, "touchable") && realized(o) && (!SL_CTL(o) || sl_ctl_enabled(o))) {
         const sl_prop_t *p = find_prop_c(o, "touchable");
         slate_value_t v = slate_v_bool(true);
@@ -1534,7 +1595,14 @@ PHP_METHOD(SlateElement, off)
     sl_anim_flush();
     sl_obj_t *o = sl_obj(Z_OBJ_P(ZEND_THIS));
     bool was = sl_touch_has_cb(o);
-    sl_touch_set_cb(o, sl_touch_kind_of(type), NULL);
+    int kind = sl_touch_kind_of(type);
+    sl_touch_set_cb(o, kind, NULL);
+    if (kind == SL_TOUCH_TAP) {
+        sl_card_tap_changed(o, false);   /* a Card without an action is not touchable again */
+        if (EG(exception)) {
+            RETURN_THROWS();
+        }
+    }
     if (was && !sl_touch_has_cb(o) && !slot_true(o, "touchable")) {
         if (realized(o)) {
             const sl_prop_t *p = find_prop_c(o, "touchable");
@@ -1750,10 +1818,10 @@ bool sl_anim_collect(sl_obj_t *o, HashTable *props, bool back, slate_tween_spec_
 PHP_METHOD(SlateElement, animate)
 {
     HashTable *props;
-    zend_long ms = 300, delay = 0, repeat = 0;
+    zend_long ms = 300, delay = 0, repeat = 0, fps = 0;
     zend_object *ease = NULL;
     bool yoyo = false;
-    ZEND_PARSE_PARAMETERS_START(1, 6)
+    ZEND_PARSE_PARAMETERS_START(1, 7)
         Z_PARAM_ARRAY_HT(props)
         Z_PARAM_OPTIONAL
         Z_PARAM_LONG(ms)
@@ -1761,8 +1829,13 @@ PHP_METHOD(SlateElement, animate)
         Z_PARAM_LONG(delay)
         Z_PARAM_LONG(repeat)
         Z_PARAM_BOOL(yoyo)
+        Z_PARAM_LONG(fps)
     ZEND_PARSE_PARAMETERS_END();
     if (!sl_anim_times(ms, delay, repeat)) {
+        RETURN_THROWS();
+    }
+    if (fps < 0 || fps > 255) {
+        zend_value_error("fps must be between 0 and 255");
         RETURN_THROWS();
     }
     sl_obj_t *o = sl_obj(Z_OBJ_P(ZEND_THIS));
@@ -1772,6 +1845,7 @@ PHP_METHOD(SlateElement, animate)
     spec.delay_ms = (int32_t)delay;
     spec.repeat = (int32_t)repeat;
     spec.yoyo = yoyo;
+    spec.fps = (uint8_t)fps;
     spec.ease = sl_ease_of(ease);
     /* with yoyo and an odd number of repeats the last run comes back: it ends where it starts */
     if (!sl_anim_collect(o, props, yoyo && repeat > 0 && (repeat & 1), &spec)
@@ -1842,6 +1916,7 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_element_animate, 0, 1, Baremetal\
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, delay, IS_LONG, 0, "0")
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, repeat, IS_LONG, 0, "0")
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, yoyo, _IS_BOOL, 0, "false")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, fps, IS_LONG, 0, "0")
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_element_ease, 0, 1, IS_STATIC, 0)
@@ -1930,6 +2005,7 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_group_ctor, 0, 0, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, cache, _IS_BOOL, 0, "false")
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, blur, IS_LONG, 0, "0")
     ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, shadow, Baremetal\\Slate\\Shadow, 1, "null")
+    ZEND_ARG_TYPE_MASK(0, opaque, MAY_BE_BOOL | MAY_BE_LONG, "false")
 ZEND_END_ARG_INFO()
 
 
@@ -2007,6 +2083,8 @@ static zend_type type_of(uint8_t t)
         return (zend_type)ZEND_TYPE_INIT_CLASS(s_axis_name, 0, 0);
     case PT_CLIPON:
         return (zend_type)ZEND_TYPE_INIT_CODE(_IS_BOOL, 0, 0);
+    case PT_OPAQUE:
+        return (zend_type)ZEND_TYPE_INIT_MASK(MAY_BE_BOOL | MAY_BE_LONG);
     case PT_BLUR:
     case PT_PIXELS:
     case PT_CSIZE:

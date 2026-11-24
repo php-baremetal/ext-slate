@@ -3,6 +3,8 @@
 #include "controls.h"
 
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 
 #if SLATE_HAS_CONTROLS
 
@@ -358,6 +360,177 @@ void slate_ctl_check(float pts[6])
     for (int i = 0; i < 6; i++) {
         pts[i] = p[i];
     }
+}
+
+/* ---- SlideButton ---- */
+
+int slate_ctl_slide_max(int w)
+{
+    return w - SLATE_CTL_SLIDE_MARGIN - SLATE_CTL_SLIDE_KNOB;
+}
+
+double slate_ctl_slide_knob_x(double x, int w)
+{
+    double hi = slate_ctl_slide_max(w);
+    if (!(x > SLATE_CTL_SLIDE_MARGIN) || hi <= SLATE_CTL_SLIDE_MARGIN) {   /* NaN too */
+        return SLATE_CTL_SLIDE_MARGIN;
+    }
+    return x > hi ? hi : x;
+}
+
+double slate_ctl_slide_progress(double knob_x, int w)
+{
+    double run = slate_ctl_slide_max(w) - SLATE_CTL_SLIDE_MARGIN;
+    if (!(run > 0)) {
+        return 0;
+    }
+    double t = (knob_x - SLATE_CTL_SLIDE_MARGIN) / run;
+    return !(t > 0) ? 0 : t > 1 ? 1 : t;
+}
+
+bool slate_ctl_slide_done(double progress)
+{
+    return progress >= SLATE_CTL_SLIDE_DONE_PCT / 100.0 - 1e-9;
+}
+
+/* ---- Stepper ---- */
+
+int slate_ctl_stepper_w(int text_w)
+{
+    return 2 * SLATE_CTL_STEP_KEY + text_w + 2 * SLATE_CTL_STEP_PAD;
+}
+
+double slate_ctl_step(double v, int n, double min, double max, double step, bool wrap)
+{
+    if (n == 0 || !(step > 0) || !(max > min)) {
+        return v;
+    }
+    double last = slate_ctl_snap(max, min, max, step), eps = step * 1e-9;
+    int dir = n < 0 ? -1 : 1;
+    long long left = n < 0 ? -(long long)n : (long long)n;
+    /* after the first step v is on the grid, and with wrap it goes round its points: the rest modulo their count */
+    double points = floor((last - min) / step + 0.5) + 1;
+    if (wrap && left > 1 && points < 2147483647.0) {
+        left = 1 + (left - 1) % (long long)points;
+    }
+    for (; left > 0; left--) {
+        double next;
+        if (dir > 0) {
+            next = v >= last - eps ? (wrap ? min : v) : slate_ctl_snap(v + step, min, max, step);
+        } else {
+            next = v <= min + eps ? (wrap ? last : v) : slate_ctl_snap(v - step, min, max, step);
+        }
+        if (next == v) {
+            break;
+        }
+        v = next;
+    }
+    return v;
+}
+
+bool slate_ctl_step_can(double v, int dir, double min, double max, double step, bool wrap)
+{
+    return wrap || slate_ctl_step(v, dir < 0 ? -1 : 1, min, max, step, false) != v;
+}
+
+int slate_ctl_repeat_delay(int n, int held_ms)
+{
+    if (n <= 1) {
+        return SLATE_CTL_REPEAT_FIRST_MS;
+    }
+    return held_ms < SLATE_CTL_REPEAT_FAST_AFTER_MS ? SLATE_CTL_REPEAT_MS : SLATE_CTL_REPEAT_FAST_MS;
+}
+
+int slate_ctl_drag_steps(double dy, int px)
+{
+    if (px <= 0 || !(fabs(dy) < 1e9)) {   /* NaN too */
+        return 0;
+    }
+    return (int)(-dy / px);   /* trunc toward zero */
+}
+
+/* ---- the Stepper's value format ---- */
+
+#define FORMAT_MAX 64   /* a longer format is not one */
+#define FORMAT_DIGITS 2 /* the most digits of a width or a precision */
+
+/* The conversion of f and its offset (*at), 0 when f is not a format with exactly one numeric conversion. */
+static char format_scan(const char *f, size_t *at)
+{
+    if (strlen(f) > FORMAT_MAX) {
+        return 0;
+    }
+    char conv = 0;
+    for (size_t i = 0; f[i]; i++) {
+        if (f[i] != '%') {
+            continue;
+        }
+        i++;
+        if (f[i] == '%') {
+            continue;
+        }
+        while (f[i] && strchr("-+ #0", f[i])) {
+            i++;
+        }
+        /* width and precision: at most FORMAT_DIGITS digits each (a '%999999999d' would make snprintf write for
+           long) */
+        size_t d0 = i;
+        while (f[i] >= '0' && f[i] <= '9') {
+            i++;
+        }
+        if (i - d0 > FORMAT_DIGITS) {
+            return 0;
+        }
+        if (f[i] == '.') {
+            i++;
+            d0 = i;
+            while (f[i] >= '0' && f[i] <= '9') {
+                i++;
+            }
+            if (i - d0 > FORMAT_DIGITS) {
+                return 0;
+            }
+        }
+        if (!f[i] || !strchr("diuoxXfFeEgG", f[i]) || conv) {
+            return 0;
+        }
+        conv = f[i];
+        *at = i;
+    }
+    return conv;
+}
+
+char slate_ctl_format_check(const char *f)
+{
+    size_t at;
+    return format_scan(f, &at);
+}
+
+int slate_ctl_format(char *out, size_t n, const char *f, double v)
+{
+    size_t at = 0;
+    char conv = format_scan(f, &at);
+    if (!conv) {
+        if (n) {
+            out[0] = '\0';
+        }
+        return -1;
+    }
+    if (!strchr("diuoxX", conv)) {
+        return snprintf(out, n, f, v);
+    }
+    /* f with "ll" before the conversion */
+    char fmt[FORMAT_MAX + 3];
+    memcpy(fmt, f, at);
+    fmt[at] = 'l';
+    fmt[at + 1] = 'l';
+    strcpy(fmt + at + 2, f + at);
+    double r = v != v ? 0 : v < -9.2e18 ? -9.2e18 : v > 9.2e18 ? 9.2e18 : v;   /* llround in range */
+    long long i = llround(r);
+    if (conv == 'd' || conv == 'i') {
+        return snprintf(out, n, fmt, i);
+    }
+    return snprintf(out, n, fmt, (unsigned long long)i);
 }
 
 #endif

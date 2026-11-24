@@ -41,10 +41,11 @@
  * is past the due time while the Hold is still owed (the timer late, its event lost) gets the Hold first. HoldDue has
  * no listener of its own.
  *
- * HoldDue is Slate's one internal wake-up for its timers: the Hold, and the ends of the controls' animations (a
- * Dialog's close, the toast: php_slate_control.c queues them from the tween listener and emits one HoldDue). Its
- * source and its watch are set while a Slate runs with a touch device or with the controls built (sl_due_start), so
- * Slate uses no watch more for the controls; the watch runs the controls' queue first, then the Hold.
+ * HoldDue is Slate's one internal wake-up for its timers: the Hold, the ends of the controls' animations (a
+ * Dialog's close, the toast: php_slate_control.c queues them from the tween listener and emits one HoldDue) and the
+ * controls' timer (php_slate_control.c: its callback emits HoldDue). Its source and its watch are set while a Slate
+ * runs with a touch device or with the controls built (sl_due_start), so Slate uses no watch more for the controls;
+ * the watch runs the controls' queue first, then the slots of the controls' timer that are due, then the Hold.
  *
  * Touch::$time is the touch event's $time (ext-events: ns on the base of hrtime(true), int or float as PHP integers
  * allow); a Hold's is its due time.
@@ -56,12 +57,18 @@
  * element under the finger gets nothing. Hand-off: when the captured element moves past 8 px before a Hold, the
  * innermost touchable Scroll among its ancestors (in the table of the same snapshot) that can move on the axis of the
  * larger movement (vertical on a tie) takes the touch: pressed at the Press point and time, its first DRAG at the
- * point past the threshold (no jump); then the element gets Cancel. None can: the element keeps the finger. The same
+ * point past the threshold (no jump); then the element gets Cancel. None can, or a control keeps it (sl_ctl_keeps: a
+ * Stepper's drag on its value box): the element keeps the finger. The same
  * from a Scroll that has the touch, before its own drag started and unless its press was a catch, when it cannot move
  * on that axis and an ancestor can (it gets a CANCEL). A Scroll's touch ends without its Released (a release without
  * velocity, CANCEL, cmd.h) for the causes of an element's Cancel (show(), a transition, the Scroll or an ancestor
  * removed or hidden, the Scroll no longer touchable) and for a Pressed that comes before its Released; then the rest
  * of the touch reaches nobody. While the routing drives a Scroll, its touch() does nothing (no touch is fed twice).
+ *
+ * The on-screen keyboard (slate-controls, php_slate_keyboard.c). While it is open a Pressed asks sl_kb_route() before
+ * the hit table: a touch of the keyboard (owner SL_OWN_KEYS: its Moved and Released go to sl_kb_route(), its Gesture
+ * to nobody), a tap outside it that blurs the focused field (SL_OWN_DEAD), or the scene's as usual (Rect: on the
+ * focused field). The keyboard's elements are in the top layer, never in the hit table.
  */
 #include <string.h>
 
@@ -305,6 +312,25 @@ static sl_obj_t *hit_object(int x, int y, zend_object *scene, slate_hit_t *h, in
     return NULL;   /* the engine kept publishing: as if nothing was hit */
 }
 
+sl_obj_t *sl_touch_hit(int x, int y, zend_object *scene)
+{
+    slate_hit_t h;
+    int hi;
+    uint32_t seq;
+    return hit_object(x, y, scene, &h, &hi, &seq);
+}
+
+bool sl_touch_origin(uint32_t id, int *ox, int *oy, uint32_t *seq)
+{
+    slate_hit_t h;
+    if (!s_pub || slate_hit_lookup(s_pub, id, &h, seq) < 0) {
+        return false;
+    }
+    *ox = h.ox;
+    *oy = h.oy;
+    return true;
+}
+
 /* The current entry of the captured element into its origin; true with *h when it has one. */
 static bool find_captured(slate_hit_t *h)
 {
@@ -359,15 +385,22 @@ static void deliver(zend_object *el, int kind, const sl_touch_t *p, int ox, int 
     GC_ADDREF(el);
     s_depth++;
     sl_obj_t *o = sl_obj(el);
+    bool handlers = true;
     if (SL_CTL(o)) {
         sl_ctl_touch(o, kind, p, p->x - ox, p->y - oy);   /* an exception stops the rest */
+#if SLATE_HAS_CONTROLS
+        /* a HoldButton's Tap reaches no handler (no double action) */
+        handlers = kind != SL_TOUCH_TAP || !o->ctl || !o->ctl->ops || !o->ctl->ops->no_tap;
+#endif
     }
-    zend_function *fn = EG(exception) ? NULL : zend_hash_str_find_ptr(&el->ce->function_table, method_names[kind],
-                                                                       strlen(method_names[kind]));
+    zend_function *fn = EG(exception) || !handlers ? NULL
+                                                   : zend_hash_str_find_ptr(&el->ce->function_table,
+                                                                            method_names[kind],
+                                                                            strlen(method_names[kind]));
     if (fn && !(fn->type == ZEND_INTERNAL_FUNCTION && fn->common.scope == sl_element_ce)) {
         zend_call_known_instance_method_with_1_params(fn, el, NULL, &tz);
     }
-    if (!EG(exception) && o->tcb && Z_TYPE(o->tcb->fn[kind]) == IS_OBJECT) {
+    if (handlers && !EG(exception) && o->tcb && Z_TYPE(o->tcb->fn[kind]) == IS_OBJECT) {
         zval cb, rv;
         ZVAL_COPY(&cb, &o->tcb->fn[kind]);   /* kept alive through the call (off() inside it) */
         ZVAL_UNDEF(&rv);
@@ -439,7 +472,7 @@ void sl_touch_cancel_held(void)
     sl_touch_state_t *st = &sl_touch_st;
     if (st->owner == SL_OWN_ELEMENT || st->owner == SL_OWN_SCROLL) {
         cancel(false);   /* after the handler under way, as sl_touch_recheck() */
-    } else if (st->owner == SL_OWN_SCENE) {
+    } else if (st->owner == SL_OWN_SCENE || st->owner == SL_OWN_KEYS) {
         st->owner = SL_OWN_DEAD;   /* the rest of it (and its Gesture) reaches nobody */
         st->taken = true;
     }
@@ -452,6 +485,7 @@ void sl_touch_recheck(void)
                                                                                   false)) {
         cancel(false);
     }
+    sl_text_recheck();   /* the focused field (php_slate_ctl_text.c) for the same causes */
 }
 
 /* Scene::onTouch() with the raw event. */
@@ -695,8 +729,8 @@ void sl_touch_route(zend_object *event, zend_object *scene)
     }
     sl_touch_t p;
     if (k == 3) {
-        /* Gesture: the scene's, unless an element or a Scroll has the touch or had it (the CST816S sends it after the
-           Released), or it was cancelled */
+        /* Gesture: the scene's, unless an element, a Scroll or the keyboard has the touch or had it (the CST816S
+           sends it after the Released), or it was cancelled */
         if (st->owner == SL_OWN_SCENE || (st->owner == SL_OWN_NONE && !st->taken)) {
             scene_touch(scene, event);
         }
@@ -707,6 +741,10 @@ void sl_touch_route(zend_object *event, zend_object *scene)
         cancel(true);   /* a capture whose Released was lost */
         st->owner = SL_OWN_NONE;
         st->taken = false;
+        /* the on-screen keyboard open: its touch (owner SL_OWN_KEYS), or a tap outside it that blurs the field */
+        if (sl_kb_route(SL_TOUCH_PRESS, &p, scene)) {
+            return;
+        }
         slate_hit_t h;
         int hi = -1;
         uint32_t seq = 0;
@@ -768,7 +806,10 @@ void sl_touch_route(zend_object *event, zend_object *scene)
         if (!st->past && past(&p, &st->press)) {
             st->past = true;
             hold_stop();
-            sl_obj_t *s = released || st->held ? NULL : taker(sl_obj(st->el), &p);
+            /* a control may keep it (a Stepper's drag on its box: the vertical axis) */
+            sl_obj_t *s = released || st->held || sl_ctl_keeps(sl_obj(st->el), p.x - st->press.x, p.y - st->press.y)
+                              ? NULL
+                              : taker(sl_obj(st->el), &p);
             if (s) {
                 /* the hand-off: the Scroll has the touch (pressed where and when the element was, its first DRAG
                    here), then the element gets Cancel; what that Cancel does (a show(), a removal) acts on the
@@ -803,6 +844,9 @@ void sl_touch_route(zend_object *event, zend_object *scene)
     case SL_OWN_SCROLL:
         scroll_event(&p, released);
         return;
+    case SL_OWN_KEYS:
+        sl_kb_route(released ? SL_TOUCH_RELEASE : SL_TOUCH_MOVE, &p, scene);
+        break;
     case SL_OWN_DEAD:
         break;
     default:
@@ -820,6 +864,10 @@ static void watch_hold(zend_object *event, void *arg)
     (void)event;
     (void)arg;
     sl_ctl_due_run();   /* a Dialog's close, the toast's end (nothing without the controls) */
+    if (EG(exception)) {
+        return;
+    }
+    sl_ctl_timer_run();   /* the controls' timer: its slots that are due (nothing without the controls) */
     if (EG(exception)) {
         return;
     }

@@ -41,7 +41,7 @@ Events::listen(TweenDone::class, function (TweenDone $e) use ($t) {
 
 ## animate()
 
-<!-- @method name="Element::animate(array $props, int $ms = 300, Ease $ease = Ease::OutCubic, int $delay = 0, int $repeat = 0, bool $yoyo = false): Tween" returns="Tween" -->
+<!-- @method name="Element::animate(array $props, int $ms = 300, Ease $ease = Ease::OutCubic, int $delay = 0, int $repeat = 0, bool $yoyo = false, int $fps = 0): Tween" returns="Tween" -->
 
 Moves each property of `$props` (`name => final value`) from its value on the screen to the one given, in `$ms`
 milliseconds, after `$delay` milliseconds. All the properties of one call share the time and the curve and make
@@ -50,6 +50,16 @@ one `Tween`.
 - `$repeat`: runs after the first; `-1` runs until it is stopped (it never ends, so it has no `TweenDone`).
 - `$yoyo`: the repeats go back and forth. With an odd `$repeat` the last run comes back: the element ends where it
   started.
+- A negative `$delay` starts the tween that far into its runs, as CSS's negative `animation-delay`: a loop of
+  `$ms` 3000 with `$delay` -750 starts a quarter of the way through its first run (and a tween whose runs all fall
+  before that ends at once with its final values).
+- `$fps`: 0 (the default) changes the values at every frame; 1 to 255 at most that many times a second, on a grid
+  of 1/fps s from the tween's start, so they change at the same instants on any panel and at any frame rate. Use it
+  for large, slow changes whose every frame costs a redraw of a big area: a glow that breathes over a third of the
+  screen at `fps: 10` costs 10 frames a second instead of the panel's 55 or 60, and its steps of opacity stay under a
+  level of the panel's colour. The end of the tween still gives its final values at its time. An element animated
+  only by such tweens also stays in the still image under moving content (the underlay, see
+  [Performance](./performance.md#the-underlay)): a step redraws its own area there, not the image.
 - The properties **read their final values at once**: `$card->x` is 200 right after the call above, while the card
   is still on its way. The values are checked like a write of the property (range, type, the rules between
   properties), before anything changes.
@@ -89,6 +99,7 @@ The easing curves are the cases of the enum `Ease`:
 | `OutBack` | Goes a little past the end and comes back. |
 | `OutBounce` | Bounces at the end. |
 | `OutElastic` | Oscillates around the end before it settles. |
+| `InSine`, `OutSine`, `InOutSine` | A quarter of a cosine (slow start, slow end) and a half of one: an `InOutSine` yoyo loop is a cosine, so the x and y of a point turning on a circle are two such loops, a quarter of a turn apart (a negative `$delay` of a quarter of the turn on one of them). |
 
 ## The Tween
 
@@ -99,12 +110,13 @@ The easing curves are the cases of the enum `Ease`:
 While it runs, a `Tween` holds its element; Slate holds the `Tween` until its end, so a tween whose object you
 drop still runs and still raises `TweenDone`.
 
-<!-- @method name="Tween::then(Element $e, array $props, int $ms = 300, Ease $ease = Ease::OutCubic): Tween" returns="Tween" -->
+<!-- @method name="Tween::then(Element $e, array $props, int $ms = 300, Ease $ease = Ease::OutCubic, int $fps = 0): Tween" returns="Tween" -->
 
 A tween of `$e` (the same element or another) that starts at the exact end of this one, from the values on the
 screen then. Called twice, the second follows the first (`$a->then(...)` and `$a->then(...)` make a chain of
 three). On a tween that has already ended, or was stopped, it starts at once. The values of `$props` are checked
-and read back at once, as for `animate()`.
+and read back at once, as for `animate()`. `$fps` steps it as `animate()`'s does (each tween of a chain has its own:
+give it to every step of a stepped chain); 0, the default, changes the values at every frame.
 
 <!-- @method name="Tween::stop(bool $toEnd = false): void" returns="void" -->
 
@@ -150,8 +162,10 @@ to an eased `fill` jumps. Returns the element.
 - A tween on an element that is never shown stays pending until the script ends (in an event-driven script, forever), and keeps the element and its `Tween` alive: `stop()` it if the element may never be shown.
 - `wait()` of a tween that waits (its scene not shown, or the element not visible) waits for it, up to its
   timeout.
-- A screen with tweens running composes a frame at each refresh of the panel; when the last one ends, the screen
-  is still again and no frame is composed.
+- A screen with tweens running composes a frame at each refresh of the panel where a value changed (a tween with
+  `$fps` changes them only at its steps: in between, nothing is composed); when the last one ends, the screen is
+  still again and no frame is composed. While only tweens with `$fps` run, the compositor does not even wake at
+  every refresh: it sleeps until the next step.
 - During a page transition the tweens of both scenes run; at its end those of the scene left wait.
 
 ## Page transitions
@@ -213,8 +227,8 @@ Everything is checked before anything changes: on an error no property is writte
 | `\ValueError` | `Baremetal\Slate\<Class>::$<name> cannot be animated`: a property that is not in the table above (`Text::$text`, `Group::$clip`) or does not exist; also from `ease()`. |
 | `\ValueError` | `Baremetal\Slate\<Class>::$fill cannot be animated: it is a gradient` (likewise `$color` of an `Arc`): a gradient as the target or as the value now. |
 | `\ValueError` | `Baremetal\Slate\<Class>::$fill cannot be animated: it is null` (likewise `$borderColor`): no fill or no border, as the target or as the value now. |
-| `\ValueError` | `ms must be at least 1`, `delay must be 0 or more`, `repeat must be -1 or more`, `props must name at least one property`; `ms must be at least 1` also from the `Transition` constructors. |
-| `\ValueError` | `ms must be at most 2147483647`, `delay must be at most 2147483647`, `repeat must be at most 2147483647` (`ms` also from the `Transition` constructors). |
+| `\ValueError` | `ms must be at least 1`, `repeat must be -1 or more`, `fps must be between 0 and 255`, `props must name at least one property`; `ms must be at least 1` also from the `Transition` constructors. |
+| `\ValueError` | `ms must be at most 2147483647`, `delay must be at most 2147483647`, `delay must be at least -2147483647`, `repeat must be at most 2147483647` (`ms` also from the `Transition` constructors). |
 | `\ValueError` | A value out of the property's range, with the property's own message (`Baremetal\Slate\RoundRect::$opacity must be between 0 and 1`, `...::$clip needs $w and $h greater than 0 (the clip box)`). |
 | `\TypeError` | A value of the wrong type (PHP's own message for typed properties). |
 | `\ValueError` | `Baremetal\Slate\Tween::wait(): Argument #1 ($timeout_ms) must be greater than or equal to 0`. |

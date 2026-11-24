@@ -28,6 +28,17 @@
    so it is written wholly behind the refresh and does not tear. Every band of the frame goes behind the refresh that
    the frame's pulse started, so the whole frame shows in the next one (the same delay for every row: a moving element
    does not skip a step where its band could have gone ahead). The wait counts in wait_us.
+   A driver with two frames (display_band_ops_t::frames 2) is not raced: every band goes to its hidden frame and
+   the frame ends with ops->present(), which shows it whole from the panel's next frame; the next begin waits for
+   that switch, in wait_us like present itself. The hidden frame is one frame behind, so each frame composes its
+   changes and those of the frame before (the dirty set of the frame before, added with slate_dirty_add); after
+   the start or a lost picture that makes two whole frames. A frame is never presented part-sent: when its begin
+   (BM_ERR_TIMEOUT: the switch did not come in time, e.g. while the flash is written), a push or an end fails with
+   a transient error, no more regions are sent (the region of a failed push is finished), there is no present, the
+   frame counts in aborted and its changes stay dirty for the next pulse. A present that fails with a transient
+   error leaves the frame hidden: its changes stay dirty, and the next frame draws them again and presents. A frame
+   aborted by the compositor does not present either. BM_ERR_INVALID_STATE from present is final, as from begin
+   and push. With display_band_ops_t::cpu_order the bands stay in the CPU's byte order (slate_target_t::cpu_order).
    A frame goes region by region (band_begin, the region's bands through band_push, band_end), two band buffers
    in ping-pong: the compositor draws one while the panel sends the other; a buffer is written again only after
    the done of its last push. A frame aborted by the compositor keeps its dirty set and is retried at the next
@@ -38,7 +49,8 @@
    slate_engine_error() gives the reason, nothing more is sent to the panel (the commands are still applied), and
    that buffer is never pushed or freed again (the driver may still read it: it is leaked). It also fails, with
    "the panel refused the bands (error 0x..)" and no buffer lost, when begin or push returns BM_ERR_INVALID_STATE (a panel that failed
-   for good, display_band.h) or when SLATE_REFUSED_FRAMES frames in a row had every push refused.
+   for good, display_band.h) or when SLATE_REFUSED_FRAMES frames in a row had every push refused (a begin refused on
+   a double-buffered panel counts as one).
    slate_engine_stop() always returns, within SLATE_STOP_TIMEOUT_MS.
 
    Elements. The PHP task names them by ids (uint32, not 0) that it assigns; the engine maps ids to its elements
@@ -56,11 +68,13 @@
    none at start; taken when the
    compositor asks for it (compose.h, scratch_grow: what a group composed offscreen or a cache build wants, at most
    3 * w * rows bytes), a new block that replaces the old one, or the largest of half, a quarter, ... of the size
-   asked for that fits (a size refused is not asked for again within a second); shrunk to the most the frames asked
+   asked for that fits with a block of SLATE_SCRATCH_FLOOR bytes (slate_config.h, 8 KB) still free beside it, so
+   the scratch never takes the last internal RAM (a size refused is not asked for again within a second); shrunk to the most the frames asked
    for when none asked for all of it for a second (also without frames: the task wakes for it), freed when that
    was nothing and when another scene is shown. So internal RAM that a scene does not use stays free for the rest
    of the program (Wi-Fi, DMA). Element caches stop growing at a
-   budget (cache_budget, default: half of the largest external block found at start, at most 2 MB): past it the
+   budget (cache_budget, default: half of the largest external block found at start, at most 2 MB, or twice the
+   underlay on a screen larger than 1024 x 512, slate_cache_budget_cap()): past it the
    compositor draws those elements directly (counted as cache misses). Caches only ever take external RAM
    (BM_HAL_MEM_EXTERNAL_ONLY): on a board without PSRAM the budget is 0, nothing is cached and every element is
    drawn directly, so internal RAM is left to the bands, Wi-Fi and DMA.
@@ -279,6 +293,11 @@
 #define SLATE_ENGINE_CORE BM_HAL_CORE_0
 #endif
 #define SLATE_CACHE_BUDGET_MAX (2u * 1024 * 1024)
+/* The cap of the default budget for a w x h screen: SLATE_CACHE_BUDGET_MAX, or twice the underlay (w * h * 2 bytes,
+   which lives in the same budget) when that is more, so that the underlay of a large screen takes at most half of it
+   (1280 x 720: 3.5 MB instead of 2 MB, of which 1.76 MB the underlay). Small screens keep 2 MB (360 x 360: 253 KB of
+   underlay). */
+size_t slate_cache_budget_cap(int w, int h);
 #define SLATE_ORPHANS 8                /* elements taken out of the screen whose caches are kept (Kept scenes) */
 #ifndef SLATE_DONE_TIMEOUT_MS
 #define SLATE_DONE_TIMEOUT_MS 2000     /* longest wait for a band's done (as ext-display's flush deadline) */
@@ -297,12 +316,16 @@ typedef struct {
                                     (0 when its last frame is older than a second; FPS-counter-only frames are
                                     left out) */
     uint32_t frames;             /* frames composed since the start (aborted ones not counted) */
-    uint32_t aborted;            /* frames the compositor aborted (retried later) */
+    uint32_t aborted;            /* frames the compositor aborted, and frames of a double-buffered panel dropped for
+                                    a transient error of begin, push or end (retried later) */
     uint32_t batches, cmds;      /* batches and commands applied */
     uint32_t cmd_errors;         /* commands ignored: unknown id, refused value, out of memory */
-    uint32_t push_errors;        /* band ops that returned an error (the band is sent again by the next frame) */
+    uint32_t push_errors;        /* band ops that returned an error, present included (what they did not take is
+                                    sent again by the next frames) */
     uint32_t te_fallbacks;       /* frames started without a pulse (with TE, none for SLATE_TE_FALLBACK_MS) */
     uint32_t beam_waits;         /* bands held back until the panel's scan was out of their way (with TE) */
+    uint32_t presents;           /* frames handed to the driver's present() (a double-buffered panel,
+                                    display_band_ops_t::frames 2) */
     uint32_t elements;           /* elements alive (the ids mapped) */
     uint32_t frame_us;           /* the last frame: from its start to its last band handed over */
     uint32_t compose_us;         /*   of which drawing */
@@ -333,8 +356,8 @@ typedef struct {
 /* Starts the engine task for a panel of w x h pixels with the band path ops (ops->begin etc.; panel is the
    driver's pointer, passed back to every op). refresh_hz: the panel's refresh rate (0 = unknown); has_te: the
    caller hooked slate_engine_vsync to the TE pulses (display_vsync_hook()). Returns once the task has its band
-   buffers; NULL when an argument is wrong, an engine already runs, or memory, a queue or the task
-   cannot be had. PHP task only. */
+   buffers; NULL when an argument is wrong (frames above 2, frames 2 without present), an engine already runs, or
+   memory, a queue or the task cannot be had. PHP task only. */
 slate_engine_t *slate_engine_start(const display_band_ops_t *ops, void *panel, int w, int h, float refresh_hz,
                                    bool has_te);
 /* Stops it: the task finishes the frame in progress, waits for the done of every band in flight (each at most

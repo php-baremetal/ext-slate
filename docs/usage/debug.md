@@ -40,9 +40,13 @@ slate: 58.9 fps | frame 9.8 ms (compose 6.1, wait 3.7) | dirty 31% in 3 rects | 
 | `drawn`, `culled` | Elements drawn and skipped because an opaque element covers them, per frame (counted once per band they touch). |
 | `cache ... hit ... miss` | Cached images reused, and built (or not available), per frame. |
 | `cmds` | Changes applied in the second. |
+| `scroll ... fr, ... px/ms, jitter ...%, gap ... ms, moved ...%` | Only in a second where a scroll moved: the frames that moved one, its mean speed, how unevenly it moved (the mean change of speed from one frame to the next, relative to the speed: 0 for a perfectly even motion), the longest time between two frames of a motion, and (double-buffered panels with `carry`) the share of the screen copied per such frame instead of composed (see [Scroll](scroll.md#cache-and-performance)). |
+| `carry ... in ... rects (... ms)` | Only on a double-buffered panel whose driver copies between its frames (see [Performance](performance.md)), in a second where frames used it: the share of the screen copied from the frame shown instead of composed, per frame that copied, in how many rectangles, and the time those copies took in the frame (mostly the wait for the panel's switch, which the first band would make otherwise; the copy itself is the driver's, in its own task). |
 
 The lines are printed after the frame in progress has handed over its last band, so the console (slow, and
-blocking while it writes) never delays a frame or counts in its times.
+blocking while it writes) never counts in a frame's times. On the board a small task below the compositor's priority
+writes them (a line of 250 characters takes about 22 ms at 115200 baud), so the compositor does not wait for the
+console either: before, the frame after each line came late once a second.
 
 A second without frames prints its line too, with every value at 0:
 

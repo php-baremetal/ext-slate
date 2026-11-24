@@ -408,6 +408,9 @@ bool sl_dialog_open(sl_obj_t *scene, sl_obj_t *o)
     }
     if (sl_shown_scene() == &scene->std) {
         sl_touch_cancel_held();   /* the scrim covers whatever held the finger: it gets Cancel */
+        if (!EG(exception)) {
+            sl_text_recheck();    /* ... and the focused field outside the dialog loses the focus */
+        }
     }
     return !EG(exception);
 }
@@ -498,6 +501,25 @@ sl_obj_t *sl_dialog_top(zend_object *scene)
     return NULL;
 }
 
+sl_obj_t *sl_dialog_top_settled(zend_object *scene)
+{
+    if (s_open <= 0 || !scene) {
+        return NULL;
+    }
+    sl_obj_t *so = sl_obj(scene);
+    if (!so->has_children) {
+        return NULL;
+    }
+    zval *zv;
+    ZEND_HASH_REVERSE_FOREACH_VAL(&so->children, zv) {
+        sl_obj_t *c = sl_obj(Z_OBJ_P(zv));
+        if (sl_dialog_is_open(c) && !sl_dialog_closing(c) && sl_slot_true(c, "visible")) {
+            return c;
+        }
+    } ZEND_HASH_FOREACH_END();
+    return NULL;
+}
+
 bool sl_dialog_hidden(sl_obj_t *o)
 {
     if (sl_dialog_closing(o)) {
@@ -552,6 +574,16 @@ static uint32_t dialog_child_parent(sl_obj_t *o, sl_obj_t *child)
     return o->ctl->parts[is_button(d, child) ? d->btns : d->content].id;
 }
 
+/* the y of a child's parent in the dialog, laid out and at rest (the panel's rise of open() left out) */
+static int dialog_child_y(sl_obj_t *o, sl_obj_t *child)
+{
+    dialog_t *d = dlg_of(o);
+    if (!d || !d->laid) {
+        return 0;
+    }
+    return d->p.y + (is_button(d, child) ? d->p.buttons_y : d->p.content_y);
+}
+
 static void dialog_gc(sl_obj_t *o, zend_get_gc_buffer *buf)
 {
     dialog_t *d = dlg_of(o);
@@ -585,6 +617,7 @@ static const sl_ctl_ops_t dialog_ops = {
     .touch = dialog_touch,
     .write = dialog_write,
     .child_parent = dialog_child_parent,
+    .child_y = dialog_child_y,
     .gc = dialog_gc,
     .free = dialog_free,
 };

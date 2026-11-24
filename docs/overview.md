@@ -28,9 +28,12 @@ costs nothing: no frame is composed.
 - `Element::animate()`, `Element::ease()`, `Tween` and the event `TweenDone`: animations run by the compositor.
 - `Transition` and the event `TransitionDone`: page transitions of `Slate::show()` (fade, push, cover, uncover).
 - `Scroll` (a `Group` with a view the finger drags, with inertia, snapping and bars) and the event `ScrollEnded`.
-- `Theme` and the controls: `Button`, `Toggle`, `Slider`, `Choice`, `SettingRow`, `Dialog` (with `Scene::open()`),
-  `Slate::toast()`, `ProgressRing`, `ProgressBar`, `Spinner`, `StepList`, and `Control`, the base of a control of your own.
-- `Caps`, `Align`, `ImageError`, `Ease`, `Direction` and `ScrollAxis` (enums), `LinearGradient`, `RadialGradient`, `Shadow`.
+- `Theme` and the controls: `Button`, `HoldButton`, `SlideButton`, `Toggle`, `Slider`, `Stepper`, `Choice`, `Card`,
+  `SettingRow`, `Dialog` (with `Scene::open()`), `Slate::toast()`, `ProgressRing`, `ProgressBar`, `Spinner`,
+  `StepList`, and `Control`, the base of a control of your own.
+- `TextField`: one line of text typed on Slate's on-screen keyboard (for a `Rect` or a `Round` screen).
+- `Caps`, `Align`, `ImageError`, `Ease`, `Direction`, `ScrollAxis`, and for the controls `Size`, `Variant`, `Shape`,
+  `ChoiceStyle`, `Orientation`, `CardVariant` and `ScreenShape` (enums), `LinearGradient`, `RadialGradient`, `Shadow`.
 
 ## Requirements
 
@@ -38,7 +41,7 @@ ext-slate is platform-neutral C: it has no HAL of its own.
 
 | Requires | For |
 | --- | --- |
-| `php-baremetal/ext-display` `^1.1` | The display object and the band path of its panel driver. The driver must implement the band path: on the esp32 SDK, [esp32-display-st77916](package:php-baremetal/esp32-display-st77916) 1.2 or later does. |
+| `php-baremetal/ext-display` `^1.2` | The display object and the band path of its panel driver. The driver must implement the band path: on the esp32 SDK, [esp32-display-st77916](package:php-baremetal/esp32-display-st77916) 1.2 or later does. |
 | `php-baremetal/ext-events` `^1.2` | The task of the compositor, its queues and memory (the events HAL, `php-baremetal/events-hal` 1.5, provided on esp32 by `esp32-events-hal`, which conductor adds for the project's platform), and the moment PHP returns to the event loop, when the changes are handed over. |
 | `php-baremetal/ext-input` `^1.0` | The touch events, routed to the elements and the scene. |
 | `php-baremetal/bm-common` `^1.1` | The board's blocks, for `Slate::onboard()`. |
@@ -167,10 +170,12 @@ Touch events reach `Scene::onTouch()` in the `event-driven` runtime, where ext-e
   comes when the content rests.
 - The controls are one PHP object each, their parts in the compositor, drawn with a theme set once before the
   first `show()` (it does not change while the Slate runs). They notify only the user's gestures; a write from the
-  code is drawn without a notification. The `06-display/slate-controls` example shows them all.
+  code is drawn without a notification. A `TextField` opens the on-screen keyboard when it takes the focus: it rises
+  from the bottom of a `Rect` screen and covers a `Round` one (a round screen of at least 360 px). The
+  `06-display/slate-controls` and `06-display/slate-controls-2` examples show them all.
 
 See [Scenes and pages](./usage/scenes.md), [Elements](./usage/elements.md), [Images](./usage/images.md),
 [Animations](./usage/animations.md), [Scroll](./usage/scroll.md), [Touch](./usage/touch.md),
-[Controls](./usage/controls.md), [Theme](./usage/theme.md),
+[Controls](./usage/controls.md), [Text input](./usage/text-input.md), [Theme](./usage/theme.md),
 [Effects and build options](./usage/effects-and-options.md), [Performance](./usage/performance.md) and
 [Debug](./usage/debug.md).

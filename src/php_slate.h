@@ -67,12 +67,17 @@ typedef enum {
     SL_PROGRESS_BAR,
     SL_SPINNER,
     SL_STEP_LIST,
+    SL_HOLD_BUTTON,
+    SL_SLIDE_BUTTON,
+    SL_STEPPER,
+    SL_CARD,
+    SL_TEXT_FIELD,
     SL_BASE_COUNT
 } sl_base_t;
 
 static inline bool sl_base_control(int b)
 {
-    return b >= SL_CONTROL && b <= SL_STEP_LIST;
+    return b >= SL_CONTROL && b <= SL_TEXT_FIELD;
 }
 
 /* A base whose objects have children (o->children). */
@@ -390,6 +395,7 @@ typedef enum {
     SL_OWN_ELEMENT,   /* an element captured it (sl_touch_state_t.el) */
     SL_OWN_SCROLL,    /* a Scroll has it (sl_touch_state_t.el): hit, or handed over past 8 px */
     SL_OWN_DEAD,      /* cancelled: the rest of it reaches nobody */
+    SL_OWN_KEYS,      /* the on-screen keyboard's (php_slate_keyboard.c, sl_kb_route): no element, no scene */
 } sl_touch_owner_t;
 
 /* The state of the touch under way (one finger). */
@@ -433,6 +439,11 @@ void sl_touch_cancel_held(void);
 /* Starts a capture of el at t (ox, oy: its origin, from its hit table entry): the Hold timer, then Press. false with
    an exception. */
 bool sl_touch_capture(zend_object *el, const sl_touch_t *t, int ox, int oy);
+/* The element a fresh touch at (x, y) would go to in scene (the hit table, as a Pressed looks it up); NULL: none. */
+sl_obj_t *sl_touch_hit(int x, int y, zend_object *scene);
+/* The origin on the screen of element id in the hit table (the last frame's) and the seq of that snapshot (two
+   lookups with the same seq read one frame); false when it has no entry. */
+bool sl_touch_origin(uint32_t id, int *ox, int *oy, uint32_t *seq);
 
 /* Elements: whether o has a callback; on()/off() of kind (fn NULL: off); the callbacks' GC and free. */
 bool sl_touch_has_cb(const sl_obj_t *o);
@@ -467,26 +478,36 @@ bool sl_idle_use(unsigned user, bool on);
 zend_object *sl_shown_scene(void);
 /* php_slate.c: the screen of the running Slate (false: none). */
 bool sl_screen(int *w, int *h);
+#if SLATE_HAS_CONTROLS
+/* php_slate.c: the top layer of the running Slate (engine.h, Top layer: the toasts and the keyboard), made at the first
+   call; 0 with an exception (or without a running Slate). */
+uint32_t sl_top_layer(void);
+#endif
 
 /* The short name of a class ("Gauge" for App\Gauge). */
 const char *sl_short_name(zend_class_entry *ce);
 
 /* ---- the theme and the controls (slate-controls; without it their classes are absent) ---- */
 
-/* php_slate_theme.c: Theme, Size, Variant, Shape, ChoiceStyle. */
-extern zend_class_entry *sl_theme_ce, *sl_size_ce, *sl_variant_ce, *sl_shape_ce, *sl_choice_style_ce;
+/* php_slate_theme.c: Theme, Size, Variant, Shape, ChoiceStyle, ScreenShape, Orientation, CardVariant. */
+extern zend_class_entry *sl_theme_ce, *sl_size_ce, *sl_variant_ce, *sl_shape_ce, *sl_choice_style_ce,
+    *sl_shape_screen_ce, *sl_orientation_ce, *sl_card_variant_ce;
 
 /* A Theme object: its tokens for C (the PHP side reads its public readonly properties). */
 typedef struct sl_theme {
-    uint32_t c[14];          /* bg, surface, raised, well, border, borderStrong, text, textMuted, textDim, accent,
-                                onAccent, danger, info, success: 0xRRGGBB */
+    uint32_t c[15];          /* bg, surface, raised, well, border, borderStrong, text, textMuted, textDim, accent,
+                                onAccent, danger, info, success, key: 0xRRGGBB */
     int radius, size_h[3];   /* small, medium, large */
     const struct display_font_entry *font, *font_small, *font_title, *font_mono, *font_display;   /* NULL: none */
+    uint8_t shape;           /* ScreenShape: 0 Rect, 1 Round */
+    int key_h, key_gap;      /* the keyboard's keys: height on Rect, gap */
+    int step_drag;           /* px of drag for one step of a vertical Stepper */
+    const struct display_font_entry *font_key;   /* the keys and the TextField; NULL: none */
     zend_object std;
 } sl_theme_t;
 
 enum { SL_T_BG, SL_T_SURFACE, SL_T_RAISED, SL_T_WELL, SL_T_BORDER, SL_T_BORDER_STRONG, SL_T_TEXT, SL_T_TEXT_MUTED,
-       SL_T_TEXT_DIM, SL_T_ACCENT, SL_T_ON_ACCENT, SL_T_DANGER, SL_T_INFO, SL_T_SUCCESS };
+       SL_T_TEXT_DIM, SL_T_ACCENT, SL_T_ON_ACCENT, SL_T_DANGER, SL_T_INFO, SL_T_SUCCESS, SL_T_KEY };
 
 static inline sl_theme_t *sl_theme_of(zend_object *o)
 {
@@ -546,6 +567,14 @@ struct sl_ctl_ops {
     void (*gc)(sl_obj_t *o, zend_get_gc_buffer *buf);
     /* the state goes (NULL: efree of st) */
     void (*free)(sl_obj_t *o);
+    /* a Tap reaches neither the method onTap() nor the Tap callback (a HoldButton: no double action) */
+    bool no_tap;
+    /* the touch under way, past 8 px from its Press by (dx, dy), stays the control's: no hand-off to a Scroll (a
+       Stepper's drag on its value box keeps the vertical axis) (NULL: never) */
+    bool (*keeps)(sl_obj_t *o, int dx, int dy);
+    /* the y of the engine parent of a PHP child in the control, laid out, at rest (a Dialog: its panel's y plus its
+       content's or its buttons' offset); read only when asked (the keyboard's lift), nothing per frame (NULL: 0) */
+    int (*child_y)(sl_obj_t *o, sl_obj_t *child);
 };
 
 #if SLATE_HAS_CONTROLS
@@ -573,6 +602,10 @@ bool sl_ctl_realize(sl_obj_t *o);
 void sl_ctl_free(sl_obj_t *o);
 /* The engine parent of a PHP child of o. */
 uint32_t sl_ctl_parent_of(sl_obj_t *o, sl_obj_t *child);
+/* The y of the engine parent of o's PHP child in o, at rest (ops->child_y; 0 without it). */
+int sl_ctl_child_y(sl_obj_t *o, sl_obj_t *child);
+/* Whether the touch under way, past 8 px from its Press by (dx, dy), stays o's (ops->keeps): no hand-off. */
+bool sl_ctl_keeps(sl_obj_t *o, int dx, int dy);
 /* $enabled; the factor of its opacity (1, or SLATE_CTL_DISABLED when not enabled). */
 bool sl_ctl_enabled(const sl_obj_t *o);
 float sl_ctl_opacity(const sl_obj_t *o);
@@ -601,6 +634,12 @@ bool sl_part_tween(sl_obj_t *o, int part, const slate_tween_prop_t *props, int n
                    slate_ease_t ease, int repeat, uint32_t after, bool cb, uint32_t *id);
 /* TWEEN_STOP of an internal tween (0: nothing); to_end: its final values first. false with an exception. */
 bool sl_part_tween_stop(uint32_t id, bool to_end);
+/* An internal tween of any element id (a scene's root): as sl_part_tween (the caller knows the id is realized). */
+bool sl_id_tween(uint32_t id, const slate_tween_prop_t *props, int n, int ms, int delay, slate_ease_t ease,
+                 int repeat, uint32_t after, bool cb, uint32_t *tween_id);
+/* sl_part_tween with yoyo (the odd runs go back), no delay, no chain and no end callback (a SlideButton's hint). */
+bool sl_part_tween_yoyo(sl_obj_t *o, int part, const slate_tween_prop_t *props, int n, int ms, slate_ease_t ease,
+                        int repeat, uint32_t *id);
 /* PREPARE of part (-1: the control's group) of a realized o (cmd.h): its caches are built when the batch is applied,
    and the tweens pushed after it start once they are. Nothing when o is not realized. false with an exception. */
 bool sl_part_prepare(sl_obj_t *o, int part);
@@ -620,10 +659,94 @@ void sl_ctl_unwait(uint32_t id);
 /* The Slate stops: every waiter runs with stopped, the queue is emptied. */
 void sl_ctl_due_stop(void);
 
-/* php_slate_ctl_button.c */
+/* The controls' timer: SL_TIMER_SLOTS one-shot slots on one bm_hal_timer ("slate-ctl"), armed for the nearest;
+   its callback emits HoldDue; the watch of HoldDue runs the slots that are due (sl_ctl_timer_run). PHP task. */
+typedef enum { SL_TIMER_REPEAT, SL_TIMER_LONG, SL_TIMER_BLINK, SL_TIMER_FLUSH, SL_TIMER_SLOTS } sl_timer_slot_t;
+typedef void (*sl_timer_fn_t)(zend_object *obj);
+/* The slots are shared between the controls (one finger, one focused field): SL_TIMER_FLUSH by the Stepper and the
+   TextField, SL_TIMER_REPEAT by the Stepper and the keyboard's backspace, SL_TIMER_LONG by the keyboard, SL_TIMER_BLINK
+   by the TextField (the keyboard's work holds no object: obj NULL). The rule:
+   - a control clears only its own work: sl_ctl_timer_clear_for(slot, its object) (nothing when the slot holds
+     another object's); sl_ctl_timer_clear(slot) clears whatever the slot holds (the timer's own users only);
+   - a set of a slot that holds another object's work: SL_TIMER_FLUSH runs that work first (the other control's
+     value held back goes out now: its fn runs with sl_ctl_timer_displaced() true, and must deliver, not hold it
+     again), then takes the slot; any other slot is replaced (its owner's gesture is over: one finger), and its owner
+     finds it gone (its fn does not run). */
+/* slot due in ms from now (>= 1): fn(obj) then; obj held until then (NULL allowed); a slot set again replaces its
+   fn and obj (the old obj released; SL_TIMER_FLUSH of another obj: run first, above). false with an exception: no
+   timer (nothing set), or one from the displaced fn (the slot is set all the same: the caller's work stays armed;
+   the exception is the displaced owner's). A displaced fn that stopped the Slate: nothing set. */
+bool sl_ctl_timer_set(int slot, int ms, sl_timer_fn_t fn, zend_object *obj);
+void sl_ctl_timer_clear(int slot);            /* the slot goes without running (obj released) */
+void sl_ctl_timer_clear_for(int slot, zend_object *obj);   /* the same, only when the slot holds obj's work */
+bool sl_ctl_timer_displaced(void);            /* a fn runs because another object takes its slot: flush now */
+bool sl_ctl_timer_holds(int slot, zend_object *obj);   /* the slot is on with obj's work (a set that returned false
+                                                          with the displaced owner's exception still set it) */
+void sl_ctl_timer_run(void);                  /* the due slots run (each cleared first: fn may set it again); the
+                                                 first exception stops there (the slots not run stay) */
+void sl_ctl_timer_stop(void);                 /* the Slate stops: every slot cleared, the timer stopped */
+
+/* php_slate_ctl_button.c: Button and HoldButton */
 void sl_button_register(void);
-/* A Button's width given by its container (a Dialog): laid out again (w >= 1). false with an exception. */
+/* A Button's (or a HoldButton's) width given by its container (a Dialog): laid out again (w >= 1). false with an
+   exception. */
 bool sl_button_width(sl_obj_t *o, int w);
+/* php_slate_ctl_slide.c: SlideButton */
+void sl_slide_register(void);
+/* php_slate_ctl_stepper.c: Stepper */
+void sl_stepper_register(void);
+/* php_slate_ctl_text.c: TextField and the focus (one field at a time). */
+void sl_text_register(void);
+struct display_font_entry;
+sl_obj_t *sl_text_focused(void);                      /* the field with the focus; NULL: none */
+/* the field's text (UTF-8, n bytes), cursor (characters), password shown as dots (password && !revealed), font */
+void sl_text_state(sl_obj_t *f, const char **s, size_t *n, int *cursor, bool *dots,
+                   const struct display_font_entry **font);
+bool sl_text_insert(sl_obj_t *f, uint32_t cp);        /* at the cursor; false: full or refused (nothing changes); an
+                                                         exception from onChange() is left pending (EG(exception)) */
+bool sl_text_backspace(sl_obj_t *f);                  /* before the cursor; false at 0 (an exception: as insert) */
+bool sl_text_submit(sl_obj_t *f);                     /* the change held back, onSubmit(), submitted(), blur; false
+                                                         with an exception (the focus stays then) */
+bool sl_text_blur(sl_obj_t *f);                       /* the change held back, then the focus goes (the keyboard
+                                                         closes, animated); false with an exception (the focus goes
+                                                         all the same) */
+/* after remove() / $visible / $touchable / $enabled / Scene::open(): the focused field not in the scene shown, hidden
+   with an ancestor, not enabled or under the open Dialog loses the focus (its change held back goes out first) */
+void sl_text_recheck(void);
+/* show() of another scene (now: the keyboard goes at once), stop(): the focus goes, no notification */
+void sl_text_leave(bool now);
+/* php_slate_keyboard.c: the keyboard for the field f (opened, or moved to f: Rect's lift recomputed); hidden */
+bool sl_kb_show(sl_obj_t *f);
+void sl_kb_hide(bool now);
+/* the field changed (text, cursor, dots): the Round copy follows (nothing on Rect, nothing when closed) */
+void sl_kb_field_changed(sl_obj_t *f);
+/* a touch event while the keyboard is open (php_slate_touch.c): kind SL_TOUCH_PRESS (a Pressed: whether it is the
+   keyboard's, then the owner is SL_OWN_KEYS; on Rect a Pressed outside the panel and the focused field blurs the field
+   and is nobody's: true as well), SL_TOUCH_MOVE / SL_TOUCH_RELEASE (a Moved / Released of an SL_OWN_KEYS touch). true:
+   handled (the caller stops). An exception from the field's notifications is left pending. */
+bool sl_kb_route(int kind, const sl_touch_t *p, zend_object *scene);
+/* the focused field's cursor blinks (on): the Round copy's cursor follows (nothing on Rect, nothing when closed) */
+void sl_kb_cursor(sl_obj_t *f, bool on);
+/* the keyboard open on Round covers the screen: the focused field's own blink need not be drawn */
+bool sl_kb_covers(void);
+/* toast(): a toast was added to the top layer: the keyboard goes back on top of it (REMOVE + ADD) */
+void sl_kb_raise(uint32_t layer);
+/* stop(): the keyboard's state goes (its elements went with the engine) */
+void sl_kb_stop(void);
+/* php_slate_ctl_card.c: Card */
+void sl_card_register(void);
+/* A Card object is made (sl_ctl_init): its state, and $touchable true when its class overrides onTap() (unless the
+   class declares its own $touchable). */
+void sl_card_init(sl_obj_t *o);
+/* on() or off() of TouchType::Tap of o (any element: nothing unless a Card), tap_cb: a Tap callback is set now. A Card
+   whose $touchable the code never wrote becomes touchable with onTap() overridden or a Tap callback, and not
+   touchable without either. */
+void sl_card_tap_changed(sl_obj_t *o, bool tap_cb);
+/* The code wrote $touchable of o (any element: nothing unless a Card): that value wins from now on. */
+void sl_card_touch_written(sl_obj_t *o);
+/* The engine id that gets the SET of a Card's $shadow (Group's property): its background part; 0 while the parts are
+   not realized in this engine (the card's realization sends it). */
+uint32_t sl_card_shadow_part(sl_obj_t *o);
 /* php_slate_ctl_toggle.c: Toggle and Slider */
 void sl_toggle_register(void);
 /* A Slider's track length given by its container (a SettingRow), w >= 0: laid out again. false with an exception. */
@@ -647,6 +770,9 @@ bool sl_dialog_is_open(const sl_obj_t *o);
 bool sl_dialog_closing(const sl_obj_t *o);
 /* The open dialog on top of scene (the last open one among its children whose $visible is true); NULL for none. */
 sl_obj_t *sl_dialog_top(zend_object *scene);
+/* The same without the dialogs that are closing (the next open one under them; NULL for none): the focus of a
+   TextField (php_slate_ctl_text.c) can go behind a dialog as soon as its close() starts. */
+sl_obj_t *sl_dialog_top_settled(zend_object *scene);
 /* $visible of the Dialog d set to false: a close under way ends now (removed, onClose(), closed()). false with an
    exception. */
 bool sl_dialog_hidden(sl_obj_t *d);
@@ -665,6 +791,10 @@ static inline void sl_ctl_init(sl_obj_t *o) { (void)o; }
 static inline bool sl_ctl_realize(sl_obj_t *o) { (void)o; return true; }
 static inline void sl_ctl_free(sl_obj_t *o) { (void)o; }
 static inline uint32_t sl_ctl_parent_of(sl_obj_t *o, sl_obj_t *child) { (void)child; return o->id; }
+static inline bool sl_ctl_keeps(sl_obj_t *o, int dx, int dy) { (void)o; (void)dx; (void)dy; return false; }
+static inline int sl_ctl_child_y(sl_obj_t *o, sl_obj_t *child) { (void)o; (void)child; return 0; }
+static inline void sl_card_tap_changed(sl_obj_t *o, bool tap_cb) { (void)o; (void)tap_cb; }
+static inline void sl_card_touch_written(sl_obj_t *o) { (void)o; }
 static inline bool sl_ctl_enabled(const sl_obj_t *o) { (void)o; return true; }
 static inline bool sl_dialog_closing(const sl_obj_t *o) { (void)o; return false; }
 static inline sl_obj_t *sl_dialog_top(zend_object *scene) { (void)scene; return NULL; }
@@ -684,4 +814,13 @@ static inline void sl_ctl_gc(sl_obj_t *o, zend_get_gc_buffer *buf) { (void)o; (v
 static inline void sl_ctl_due(uint32_t id) { (void)id; }
 static inline void sl_ctl_due_run(void) {}
 static inline void sl_ctl_due_stop(void) {}
+static inline void sl_ctl_timer_run(void) {}
+static inline void sl_ctl_timer_stop(void) {}
+static inline void sl_text_recheck(void) {}
+static inline void sl_text_leave(bool now) { (void)now; }
+static inline bool sl_kb_route(int kind, const sl_touch_t *p, zend_object *scene)
+{
+    (void)kind; (void)p; (void)scene;
+    return false;
+}
 #endif

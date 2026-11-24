@@ -30,7 +30,8 @@
  *     php_slate_touch.c refuses a control that is not enabled, and an element inside one);
  *   - $theme (protected readonly): the running Slate's theme when the object is made.
  *
- * add() and remove() are Group's for a user control (and a Dialog): Slate's other controls build their own parts.
+ * add() and remove() are Group's for a user control (and a Dialog, and a Card, whose children go into a content part:
+ * ops->child_parent): Slate's other controls build their own parts.
  *
  * Internal tweens. A control animates its parts with tweens of internal ids (sl_part_tween: SL_TWEEN_CTL, no
  * TweenDone). One whose end the control needs (a Dialog's close; the toast's end, php_slate.c) carries
@@ -38,6 +39,25 @@
  * queues its id here (a fixed queue of SL_DUE_MAX under a HAL lock made once) and emits one HoldDue; Slate's watch of
  * HoldDue (php_slate_touch.c) runs sl_ctl_due_run() on the PHP task, which runs the waiter of each id. A full queue
  * keeps the ids it has and counts the new one lost: the next drain then also runs every waiter whose time is past.
+ * sl_id_tween() is the same for any element id (a scene's root); sl_part_tween_yoyo() a part's tween whose odd runs go
+ * back (a SlideButton's hint).
+ *
+ * The controls' timer. The repeats, long presses, a blinking cursor and late notifications need a wake-up without a
+ * tween: SL_TIMER_SLOTS one-shot slots (fn, obj, due time) on one bm_hal_timer ("slate-ctl", created at the first set,
+ * never freed), armed for the nearest slot. Its callback (the timer's task) emits HoldDue and leaves the periodic timer
+ * running (a dropped emit is tried again a period later); the watch of HoldDue runs sl_ctl_timer_run() after the due
+ * queue: the slots due at its start run in C on the PHP task (each cleared first, so fn may set it again, for the next
+ * pass), then the timer is armed again for the rest or stopped. Nothing is armed while no slot is on: a still screen
+ * costs no wake-up (the one declared exception: the focused TextField's cursor blinks, SL_TIMER_BLINK, two wake-ups a
+ * second). Its users: the Stepper's repeat (SL_TIMER_REPEAT) and its value held back at a limit (SL_TIMER_FLUSH); the
+ * TextField's blink (SL_TIMER_BLINK) and its change held back (SL_TIMER_FLUSH); the on-screen keyboard's backspace
+ * (SL_TIMER_REPEAT) and long press (SL_TIMER_LONG), with no object (NULL). The slots are shared: a control clears only
+ * its own work (sl_ctl_timer_clear_for), and a set of SL_TIMER_FLUSH holding another object's work runs that work first
+ * (php_slate.h).
+ *
+ * Hand-off. A control whose ops->keeps says so keeps a touch past 8 px that php_slate_touch.c would otherwise hand to a
+ * Scroll (sl_ctl_keeps): a Stepper's drag on its value box keeps the vertical axis, as a Slider keeps the horizontal
+ * one (no Scroll moves on it there).
  */
 #include <string.h>
 
@@ -71,6 +91,9 @@ void sl_ctl_init(sl_obj_t *o)
     if (th) {
         zval *slot = OBJ_PROP(&o->std, s_theme_off);
         ZVAL_OBJ_COPY(slot, th);
+    }
+    if (o->base == SL_CARD) {
+        sl_card_init(o);   /* its state (made with the object: $touchable is decided now) */
     }
 }
 
@@ -203,6 +226,18 @@ uint32_t sl_ctl_parent_of(sl_obj_t *o, sl_obj_t *child)
     return id ? id : o->id;
 }
 
+int sl_ctl_child_y(sl_obj_t *o, sl_obj_t *child)
+{
+    sl_ctl_t *c = o->ctl;
+    return c && c->ops && c->ops->child_y ? c->ops->child_y(o, child) : 0;
+}
+
+bool sl_ctl_keeps(sl_obj_t *o, int dx, int dy)
+{
+    sl_ctl_t *c = o->ctl;
+    return c && c->ops && c->ops->keeps && c->ops->keeps(o, dx, dy);
+}
+
 void sl_ctl_gc(sl_obj_t *o, zend_get_gc_buffer *buf)
 {
     sl_ctl_t *c = o->ctl;
@@ -223,7 +258,36 @@ bool sl_part_tween(sl_obj_t *o, int part, const slate_tween_prop_t *props, int n
                    slate_ease_t ease, int repeat, uint32_t after, bool cb, uint32_t *id)
 {
     *id = 0;
-    if (!sl_realized(o) || part >= o->ctl->nparts || n < 1 || n > SLATE_TWEEN_PROPS_MAX) {
+    if (!sl_realized(o) || part >= o->ctl->nparts) {
+        return true;
+    }
+    return sl_id_tween(part < 0 ? o->id : o->ctl->parts[part].id, props, n, ms, delay, ease, repeat, after, cb, id);
+}
+
+static bool id_tween(uint32_t id, const slate_tween_prop_t *props, int n, int ms, int delay, slate_ease_t ease,
+                     int repeat, bool yoyo, uint32_t after, bool cb, uint32_t *tween_id);
+
+bool sl_id_tween(uint32_t id, const slate_tween_prop_t *props, int n, int ms, int delay, slate_ease_t ease,
+                 int repeat, uint32_t after, bool cb, uint32_t *tween_id)
+{
+    return id_tween(id, props, n, ms, delay, ease, repeat, false, after, cb, tween_id);
+}
+
+bool sl_part_tween_yoyo(sl_obj_t *o, int part, const slate_tween_prop_t *props, int n, int ms, slate_ease_t ease,
+                        int repeat, uint32_t *id)
+{
+    *id = 0;
+    if (!sl_realized(o) || part >= o->ctl->nparts) {
+        return true;
+    }
+    return id_tween(part < 0 ? o->id : o->ctl->parts[part].id, props, n, ms, 0, ease, repeat, true, 0, false, id);
+}
+
+static bool id_tween(uint32_t id, const slate_tween_prop_t *props, int n, int ms, int delay, slate_ease_t ease,
+                     int repeat, bool yoyo, uint32_t after, bool cb, uint32_t *tween_id)
+{
+    *tween_id = 0;
+    if (!sl_g.engine || !id || n < 1 || n > SLATE_TWEEN_PROPS_MAX) {
         return true;
     }
     uint32_t tid = sl_tween_ctl_id(cb);
@@ -237,14 +301,15 @@ bool sl_part_tween(sl_obj_t *o, int part, const slate_tween_prop_t *props, int n
     spec.ms = ms;
     spec.delay_ms = delay;
     spec.repeat = repeat;
+    spec.yoyo = yoyo;
     spec.ease = (uint8_t)ease;
     spec.n = (uint8_t)n;
     memcpy(spec.props, props, (size_t)n * sizeof *props);
-    slate_cmd_t c = { .kind = SLATE_CMD_TWEEN, .id = part < 0 ? o->id : o->ctl->parts[part].id, .data = &spec };
+    slate_cmd_t c = { .kind = SLATE_CMD_TWEEN, .id = id, .data = &spec };
     if (!sl_push(&c)) {
         return false;
     }
-    *id = tid;
+    *tween_id = tid;
     return true;
 }
 
@@ -466,6 +531,191 @@ void sl_ctl_due_stop(void)
     s_waiters_ready = false;
 }
 
+/* ---- the controls' timer ---- */
+
+/* The PHP task's slots; the timer (created once, never freed) is shared with its task only through its callback. */
+typedef struct {
+    bool on;
+    int64_t due_us;        /* bm_hal_now_us() */
+    sl_timer_fn_t fn;
+    zend_object *obj;      /* a reference (NULL: none) */
+    uint32_t seq;          /* +1 at each set: a run pass tells a slot set during it */
+} sl_timer_slot_rec_t;
+static sl_timer_slot_rec_t s_slots[SL_TIMER_SLOTS];
+static bm_hal_timer_t *s_ctl_timer;
+
+#define TIMER_EARLY_US 1000   /* a slot this close to its time runs (as the Hold's timer) */
+
+static void ctl_timer_cb(void *arg)
+{
+    (void)arg;
+    /* The timer is NOT stopped here: the HAL timer is periodic, so an emit dropped (a full event pool) is tried again
+       one period later, and no stop from this task can kill a timer the PHP task has just armed again. The PHP task
+       alone stops or re-arms it (timer_arm(), after the due slots ran in the watch of HoldDue). Until then the extra
+       ticks only queue HoldDue again, which coalesces (one waits at most); the period is at least TIMER_EARLY_US. */
+    sl_due_emit();
+}
+
+/* The timer for the nearest slot; stopped when none is on. */
+static void timer_arm(void)
+{
+    if (!s_ctl_timer) {
+        return;
+    }
+    int64_t due = 0;
+    bool any = false;
+    for (int i = 0; i < SL_TIMER_SLOTS; i++) {
+        if (s_slots[i].on && (!any || s_slots[i].due_us < due)) {
+            due = s_slots[i].due_us;
+            any = true;
+        }
+    }
+    bm_hal_timer_stop(s_ctl_timer);
+    if (any) {
+        /* at least TIMER_EARLY_US: a slot that close runs anyway (sl_ctl_timer_run), and the periodic timer never
+           ticks faster than that while the PHP task is busy */
+        int64_t us = due - bm_hal_now_us();
+        bm_hal_timer_start_us(s_ctl_timer, (uint64_t)(us < TIMER_EARLY_US ? TIMER_EARLY_US : us));
+    }
+}
+
+/* The slot off; its obj handed to *obj (NULL: none). */
+static void slot_off(int slot, zend_object **obj)
+{
+    sl_timer_slot_rec_t *r = &s_slots[slot];
+    *obj = r->obj;
+    r->on = false;
+    r->fn = NULL;
+    r->obj = NULL;
+}
+
+static bool s_displaced;   /* a fn runs because another object takes its slot (sl_ctl_timer_displaced) */
+
+bool sl_ctl_timer_displaced(void)
+{
+    return s_displaced;
+}
+
+#define DISPLACE_MAX 4   /* a displaced fn that sets the slot again for yet another object: run it too, this often */
+
+bool sl_ctl_timer_set(int slot, int ms, sl_timer_fn_t fn, zend_object *obj)
+{
+    if (slot < 0 || slot >= SL_TIMER_SLOTS || !fn || !sl_g.engine) {
+        return true;   /* no running Slate: nothing set (no object held until a stop that will not come) */
+    }
+    if (!s_ctl_timer) {
+        s_ctl_timer = bm_hal_timer_create(ctl_timer_cb, NULL, "slate-ctl");
+        if (!s_ctl_timer) {
+            zend_throw_exception(spl_ce_RuntimeException, "Slate: out of memory for the controls' timer", 0);
+            return false;
+        }
+    }
+    /* SL_TIMER_FLUSH holding another object's work: that work goes out now (php_slate.h, the rule of the slots). An
+       exception from it is the displaced owner's: it propagates, but the caller's slot is set all the same. */
+    bool threw = false;
+    for (int n = 0; slot == SL_TIMER_FLUSH && s_slots[slot].on && s_slots[slot].obj != obj && n < DISPLACE_MAX
+                    && !threw; n++) {
+        sl_timer_fn_t pfn = s_slots[slot].fn;
+        zend_object *pobj;
+        slot_off(slot, &pobj);
+        bool was = s_displaced;
+        s_displaced = true;
+        pfn(pobj);
+        s_displaced = was;
+        if (pobj) {
+            OBJ_RELEASE(pobj);
+        }
+        threw = EG(exception) != NULL;
+    }
+    if (!sl_g.engine) {
+        return !threw;   /* the displaced fn stopped the Slate: nothing set (no object held for a stop gone by) */
+    }
+    zend_object *old;
+    slot_off(slot, &old);
+    sl_timer_slot_rec_t *r = &s_slots[slot];
+    r->on = true;
+    r->due_us = bm_hal_now_us() + (int64_t)(ms < 1 ? 1 : ms) * 1000;
+    r->fn = fn;
+    r->obj = obj;
+    r->seq++;
+    if (obj) {
+        GC_ADDREF(obj);
+    }
+    timer_arm();
+    if (old) {
+        OBJ_RELEASE(old);   /* after: its free may set a slot */
+    }
+    return !threw;
+}
+
+void sl_ctl_timer_clear(int slot)
+{
+    if (slot < 0 || slot >= SL_TIMER_SLOTS || !s_slots[slot].on) {
+        return;
+    }
+    zend_object *old;
+    slot_off(slot, &old);
+    timer_arm();
+    if (old) {
+        OBJ_RELEASE(old);
+    }
+}
+
+bool sl_ctl_timer_holds(int slot, zend_object *obj)
+{
+    return slot >= 0 && slot < SL_TIMER_SLOTS && s_slots[slot].on && s_slots[slot].obj == obj;
+}
+
+void sl_ctl_timer_clear_for(int slot, zend_object *obj)
+{
+    if (slot >= 0 && slot < SL_TIMER_SLOTS && s_slots[slot].on && s_slots[slot].obj == obj) {
+        sl_ctl_timer_clear(slot);
+    }
+}
+
+void sl_ctl_timer_run(void)
+{
+    /* the slots due when the pass starts: one set by a fn during the pass (even with ms 1) waits for the next one */
+    bool due[SL_TIMER_SLOTS];
+    uint32_t seq[SL_TIMER_SLOTS];
+    int64_t now = bm_hal_now_us();
+    for (int i = 0; i < SL_TIMER_SLOTS; i++) {
+        due[i] = s_slots[i].on && s_slots[i].due_us - now <= TIMER_EARLY_US;
+        seq[i] = s_slots[i].seq;
+    }
+    for (int i = 0; i < SL_TIMER_SLOTS && !EG(exception); i++) {
+        sl_timer_slot_rec_t *r = &s_slots[i];
+        if (!due[i] || !r->on || r->seq != seq[i]) {
+            continue;   /* not due, or cleared or set again by an earlier fn of this pass */
+        }
+        sl_timer_fn_t fn = r->fn;
+        zend_object *obj;
+        slot_off(i, &obj);
+        fn(obj);
+        if (obj) {
+            OBJ_RELEASE(obj);
+        }
+    }
+    timer_arm();   /* the rest (and what fn set) */
+}
+
+void sl_ctl_timer_stop(void)
+{
+    /* every slot off and the timer stopped first; the objects released after (a free may call into the timer) */
+    zend_object *objs[SL_TIMER_SLOTS];
+    for (int i = 0; i < SL_TIMER_SLOTS; i++) {
+        slot_off(i, &objs[i]);
+    }
+    if (s_ctl_timer) {
+        bm_hal_timer_stop(s_ctl_timer);
+    }
+    for (int i = 0; i < SL_TIMER_SLOTS; i++) {
+        if (objs[i]) {
+            OBJ_RELEASE(objs[i]);
+        }
+    }
+}
+
 /* ---- touch and notifications ---- */
 
 /* The method lcname of o's class unless it is Control's own (empty): NULL then. */
@@ -516,14 +766,12 @@ bool sl_ctl_touch(sl_obj_t *o, int kind, const sl_touch_t *p, int lx, int ly)
 
 bool sl_ctl_notify(sl_obj_t *o, zval *value)
 {
+    GC_ADDREF(&o->std);   /* held through both calls: onChange() may drop every other reference on o */
     zend_function *fn = user_method(o, "onchange", sizeof("onchange") - 1);
     if (fn) {
         zend_call_known_instance_method_with_1_params(fn, &o->std, NULL, value);
-        if (EG(exception)) {
-            return false;
-        }
     }
-    if (o->ctl && Z_TYPE(o->ctl->changed) == IS_OBJECT) {
+    if (!EG(exception) && o->ctl && Z_TYPE(o->ctl->changed) == IS_OBJECT) {
         zval cb, rv;
         ZVAL_COPY(&cb, &o->ctl->changed);   /* kept alive through the call (changed(null) inside it) */
         ZVAL_UNDEF(&rv);
@@ -531,7 +779,9 @@ bool sl_ctl_notify(sl_obj_t *o, zval *value)
         zval_ptr_dtor(&rv);
         zval_ptr_dtor(&cb);
     }
-    return !EG(exception);
+    bool ok = !EG(exception);
+    OBJ_RELEASE(&o->std);
+    return ok;
 }
 
 /* ---- the properties of Slate's controls ---- */
@@ -542,10 +792,18 @@ static zend_property_info *ctl_prop_info(const sl_obj_t *o, zend_string *name)
         return NULL;
     }
     zend_property_info *info = zend_hash_find_ptr(&o->std.ce->properties_info, name);
-    if (!info || info->ce != s_ce[o->base] || (info->flags & ZEND_ACC_STATIC)) {
+    if (!info || (info->flags & ZEND_ACC_STATIC)) {
         return NULL;
     }
-    if (s_ce[o->base]->parent && zend_hash_exists(&s_ce[o->base]->parent->properties_info, name)) {
+    /* declared by the base's class or by a Slate control class it extends (HoldButton: Button's $text) */
+    zend_class_entry *c = s_ce[o->base];
+    while (c && c != sl_control_ce && info->ce != c) {
+        c = c->parent;
+    }
+    if (!c || c == sl_control_ce) {
+        return NULL;
+    }
+    if (zend_hash_exists(&sl_control_ce->properties_info, name)) {
         return NULL;   /* an Element property the class redeclares (Toggle::$hitPad): the elements' */
     }
     return info;
@@ -667,10 +925,10 @@ PHP_METHOD(SlateControl, builtinPressed)
     }
 }
 
-/* add() and remove(): a user control's (and a Dialog's) own children; Slate's other controls refuse. */
+/* add() and remove(): a user control's (and a Dialog's, a Card's) own children; Slate's other controls refuse. */
 static bool children_args(sl_obj_t *o, zval *args, uint32_t argc)
 {
-    if (o->base != SL_CONTROL && o->base != SL_DIALOG) {
+    if (o->base != SL_CONTROL && o->base != SL_DIALOG && o->base != SL_CARD) {
         zend_throw_error(NULL, "%s: a control builds its own parts", ZSTR_VAL(o->std.ce->name));
         return false;
     }
@@ -794,6 +1052,10 @@ void sl_controls_register(void)
     sl_row_register();
     sl_dialog_register();
     sl_progress_register();
+    sl_slide_register();
+    sl_stepper_register();
+    sl_card_register();
+    sl_text_register();
 }
 
 #endif

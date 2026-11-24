@@ -164,3 +164,43 @@ void slate_dirty_add(slate_dirty_t *d, slate_rect_t r, int screen_w, int screen_
         d->r[d->n++] = r;
     }
 }
+
+int slate_dirty_sub(const slate_dirty_t *a, const slate_dirty_t *b, slate_rect_t *out, int max)
+{
+    int n = 0;
+    for (int i = 0; i < a->n; i++) {
+        if (n == max) {
+            return -1;
+        }
+        int first = n;   /* the pieces of a->r[i]: out[first..n) */
+        out[n++] = a->r[i];
+        for (int j = 0; j < b->n; j++) {
+            slate_rect_t cut = b->r[j];
+            for (int k = first; k < n;) {
+                slate_rect_t r = out[k];
+                if (!meet(r, cut)) {
+                    k++;
+                    continue;
+                }
+                slate_rect_t c = slate_rect_and(r, cut);
+                slate_rect_t piece[4] = {
+                    { r.x0, r.y0, r.x1, c.y0 }, { r.x0, c.y1, r.x1, r.y1 },   /* above, below */
+                    { r.x0, c.y0, c.x0, c.y1 }, { c.x1, c.y0, r.x1, c.y1 },   /* left, right */
+                };
+                out[k] = out[--n];   /* r goes, its pieces come at the end (looked at by this cut: they miss it) */
+                for (int p = 0; p < 4; p++) {
+                    if (!slate_rect_empty(piece[p])) {
+                        if (n == max) {
+                            return -1;
+                        }
+                        out[n++] = piece[p];
+                    }
+                }
+                if (k >= n) {
+                    break;
+                }
+            }
+        }
+    }
+    return n;
+}

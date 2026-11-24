@@ -619,10 +619,6 @@ bool sl_anim_times(zend_long ms, zend_long delay, zend_long repeat)
         zend_value_error("ms must be at least 1");
         return false;
     }
-    if (delay < 0) {
-        zend_value_error("delay must be 0 or more");
-        return false;
-    }
     if (repeat < -1) {
         zend_value_error("repeat must be -1 or more");
         return false;
@@ -634,12 +630,16 @@ bool sl_anim_times(zend_long ms, zend_long delay, zend_long repeat)
         return false;
     }
 #endif
+    if (delay < -INT32_MAX) {   /* on 32 bits too: PHP_INT_MIN (INT32_MIN) has no positive counterpart */
+        zend_value_error("delay must be at least %d", -(int)INT32_MAX);
+        return false;
+    }
     return true;
 }
 
 static const char *const ease_names[SLATE_EASE_COUNT] = {
     "Linear", "InQuad", "OutQuad", "InOutQuad", "InCubic", "OutCubic", "InOutCubic", "OutBack", "OutBounce",
-    "OutElastic",
+    "OutElastic", "InSine", "OutSine", "InOutSine",
 };
 
 uint8_t sl_ease_of(zend_object *ease)
@@ -986,29 +986,36 @@ ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_tween_then, 0, 2, Baremetal\\Slat
     ZEND_ARG_TYPE_INFO(0, props, IS_ARRAY, 0)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, ms, IS_LONG, 0, "300")
     ZEND_ARG_OBJ_INFO_WITH_DEFAULT_VALUE(0, ease, Baremetal\\Slate\\Ease, 0, "\\Baremetal\\Slate\\Ease::OutCubic")
+    ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, fps, IS_LONG, 0, "0")
 ZEND_END_ARG_INFO()
 
 /* then(): a tween of $e that starts when this one (and what is already chained after it) ends; at once when this
-   one has ended or stopped. */
+   one has ended or stopped. fps: its steps, as animate()'s. */
 PHP_METHOD(SlateTween, then)
 {
     zend_object *eo, *ease = NULL;
     HashTable *props;
-    zend_long ms = 300;
-    ZEND_PARSE_PARAMETERS_START(2, 4)
+    zend_long ms = 300, fps = 0;
+    ZEND_PARSE_PARAMETERS_START(2, 5)
         Z_PARAM_OBJ_OF_CLASS(eo, sl_element_ce)
         Z_PARAM_ARRAY_HT(props)
         Z_PARAM_OPTIONAL
         Z_PARAM_LONG(ms)
         Z_PARAM_OBJ_OF_CLASS(ease, sl_ease_ce)
+        Z_PARAM_LONG(fps)
     ZEND_PARSE_PARAMETERS_END();
     if (!sl_anim_times(ms, 0, 0)) {
+        RETURN_THROWS();
+    }
+    if (fps < 0 || fps > 255) {
+        zend_value_error("fps must be between 0 and 255");
         RETURN_THROWS();
     }
     slate_tween_spec_t spec;
     memset(&spec, 0, sizeof spec);
     spec.ms = (int32_t)ms;
     spec.ease = sl_ease_of(ease);
+    spec.fps = (uint8_t)fps;
     if (!sl_anim_collect(sl_obj(eo), props, false, &spec)
         || !sl_tween_make(return_value, sl_obj(eo), &spec, Z_OBJ_P(ZEND_THIS))) {
         RETURN_THROWS();

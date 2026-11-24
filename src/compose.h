@@ -44,11 +44,12 @@
       scroll drawn straight into the band, an item of their own right after its children; else drawn after the
       group's content with its opacity;
    5. converts the band to the panel's byte order (high byte first, slate_swap565_row, in place: the compositor
-      swaps, not the engine) and calls emit(ctx, region, y0, rows, px): px holds rows x region width pixels,
-      stride = region width (contiguous), screen rows y0 .. y0 + rows - 1. The bands of one region are emitted
-      in order, the first with y0 == region.y0, the last ending at region.y1: a driver can open the panel window
-      on the first and close it on the last. After emit the buffer belongs to the target until it reports it
-      free through wait_free; the compositor writes it again only after wait_free(ctx, i) returns.
+      swaps, not the engine), unless target->cpu_order, and calls emit(ctx, region, y0, rows, px): px holds
+      rows x region width pixels, stride = region width (contiguous), screen rows y0 .. y0 + rows - 1. The bands
+      of one region are emitted in order, the first with y0 == region.y0, the last ending at region.y1: a driver
+      can open the panel window on the first and close it on the last. After emit the buffer belongs to the
+      target until it reports it free through wait_free; the compositor writes it again only after
+      wait_free(ctx, i) returns.
    The dirty set is left empty.
 
    Underlay (slate_compose_underlay): the background and the bottom items that have not changed for a few
@@ -63,6 +64,10 @@
    blends: with alpha or below opacity 1); the image
    (w x h x 2 bytes plus a bit per pair of columns per row) comes from cache_alloc and is given back when an
    element's cache needs the memory (the underlay then stays off until another scene is shown).
+   Stepped items (slate_el_t::stepped: animated only by tweens with steps, so they change now and then): up to
+   UNDER_STEPPED of them join P whatever their age, and a change of one keeps P: only its old and new area (its
+   dirty rect) in the image are given up, drawn again by the frame that composes them. A glow that breathes in steps
+   under a band that moves at every frame then costs its own area at each step, not the image again.
 
    Placement: elements drawn through a cache sit on whole pixels (scene.h, "Placement").
 
@@ -155,6 +160,7 @@ typedef struct {
        its opacity from scratch_max bytes is drawn with it from what was asked for. Same pixels either way. */
     void *(*scratch_grow)(void *ctx, size_t bytes, size_t *got);
     size_t scratch_max;
+    bool cpu_order;    /* the panel takes its bands in the CPU's byte order: no swap at step 5 */
 } slate_target_t;
 
 /* Composes the dirty regions of the scene under root (root itself included: its origin is its parent's origin,
@@ -167,10 +173,17 @@ void slate_compose(slate_el_t *root, slate_dirty_t *d, const slate_target_t *t, 
    through a cache (a cached group, a shadow, a blur, a cached scroll's content), $visible false skipping a subtree
    ($opacity is not looked at). Nothing is drawn or emitted; st counts the hits and misses (and scratch_want). The
    next frame finds those images ready (the time of their building is out of it). */
+/* The screen rectangle that e covers with opaque pixels whatever is under it (empty when none), given its parent's
+   origin (slate_el_parent_origin): the interior the compositor skips under e. */
+slate_rect_t slate_compose_opaque_rect(const slate_el_t *e, float pox, float poy);
 void slate_compose_prepare(slate_el_t *el, const slate_target_t *t, slate_stats_t *st);
 
 /* Turns the underlay on or off for the frames that follow (off by default; off keeps the one there is, unused). */
 void slate_compose_underlay(bool on);
+
+/* Counters since the start: the times P was defined (the image started again), the stepped changes kept in P, and
+   the pixels of the image given up for them. For tests and measurements. */
+void slate_compose_under_stats(uint32_t *defs, uint32_t *steps, uint32_t *step_px);
 
 /* Gives the underlay's memory back now (cache_free); a later frame with the underlay on defines it again. */
 void slate_compose_underlay_free(void);

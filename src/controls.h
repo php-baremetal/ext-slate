@@ -1,6 +1,7 @@
 /* controls.h - the pure rules of Slate's controls (php_slate_control.c, php_slate_ctl_*.c): colour mixing and alpha,
    paddings, sizes, the Toggle's measures, the Slider's maths, the Choice's layouts, the SettingRow's, the Dialog's, the
-   toast's, the progress controls' and the StepList's. Pure C, no ESP-IDF and no PHP.
+   toast's, the progress controls', the StepList's, the HoldButton's, the SlideButton's, the Stepper's and its value
+   format. Pure C, no ESP-IDF and no PHP.
 
    Colours here are 0xRRGGBB (no alpha byte) unless said otherwise. The pressed look of a control mixes its fill
    SLATE_CTL_PRESS_PCT percent toward white in SLATE_CTL_PRESS_MS; a control that is not enabled is drawn at
@@ -9,6 +10,7 @@
 #define SLATE_CONTROLS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef enum { SLATE_CTL_SMALL, SLATE_CTL_MEDIUM, SLATE_CTL_LARGE } slate_ctl_size_t;
@@ -133,5 +135,64 @@ float slate_ctl_ring_to(float v);
 slate_ctl_box_t slate_ctl_step_row(int i, int w);
 /* the check of a done step, relative to its row: (18, 24) - (22, 28) - (30, 20) */
 void slate_ctl_check(float pts[6]);
+
+/* HoldButton: $holdMs, the fill (the variant's colour at SLATE_CTL_HOLD_PCT %), full for KEEP, gone in BACK */
+#define SLATE_CTL_HOLD_MIN 200
+#define SLATE_CTL_HOLD_MAX 10000
+#define SLATE_CTL_HOLD_PCT 35
+#define SLATE_CTL_HOLD_KEEP_MS 200
+#define SLATE_CTL_HOLD_BACK_MS 150
+
+/* SlideButton: 64 high, the knob 56 with a margin of 4; done past 90 % */
+#define SLATE_CTL_SLIDE_H 64
+#define SLATE_CTL_SLIDE_KNOB 56
+#define SLATE_CTL_SLIDE_MARGIN 4
+#define SLATE_CTL_SLIDE_MIN_W 160
+#define SLATE_CTL_SLIDE_DONE_PCT 90
+#define SLATE_CTL_SLIDE_END_MS 120
+#define SLATE_CTL_SLIDE_BACK_MS 250
+#define SLATE_CTL_SLIDE_ARROW_PX 8
+#define SLATE_CTL_SLIDE_ARROW_MS 1400
+#define SLATE_CTL_SLIDE_SHINE_MS 2600
+/* the knob's left edge at its end: w - margin - knob */
+int slate_ctl_slide_max(int w);
+/* the knob's left edge for x, within margin..slate_ctl_slide_max(w) */
+double slate_ctl_slide_knob_x(double x, int w);
+/* 0..1: (knob_x - margin) / (max - margin) */
+double slate_ctl_slide_progress(double knob_x, int w);
+/* progress at or past SLATE_CTL_SLIDE_DONE_PCT % (1e-9 of slack) */
+bool slate_ctl_slide_done(double progress);
+
+/* Stepper: Horizontal keys 48 x 48, padding 12; Vertical keys 44 high, the value box 156, w 0: 124 */
+#define SLATE_CTL_STEP_KEY 48
+#define SLATE_CTL_STEP_PAD 12
+#define SLATE_CTL_STEPV_W 124
+#define SLATE_CTL_STEPV_KEY_H 44
+#define SLATE_CTL_STEPV_BOX_H 156
+#define SLATE_CTL_REPEAT_FIRST_MS 400
+#define SLATE_CTL_REPEAT_MS 120
+#define SLATE_CTL_REPEAT_FAST_AFTER_MS 2000
+#define SLATE_CTL_REPEAT_FAST_MS 50
+/* Horizontal with w 0: two keys + the widest text + 2 paddings */
+int slate_ctl_stepper_w(int text_w);
+/* n steps (signed) from v, each on the grid of slate_ctl_snap: past the last grid point (at or below max) with wrap
+   to min, without it stays; below min with wrap to the last grid point, without it stays */
+double slate_ctl_step(double v, int n, double min, double max, double step, bool wrap);
+/* a step toward dir (+1 / -1) changes v (wrap: always) */
+bool slate_ctl_step_can(double v, int dir, double min, double max, double step, bool wrap);
+/* the delay before the next repeat: n steps already done in this hold (the Press's is the first), held_ms since
+   the Press: n == 1 -> 400; held_ms < 2000 -> 120; else 50 */
+int slate_ctl_repeat_delay(int n, int held_ms);
+/* the steps of a vertical drag: dy (down positive) from the Press, px per step; up increases: trunc(-dy / px) */
+int slate_ctl_drag_steps(double dy, int px);
+
+/* A printf format with exactly one numeric conversion: '%' [flags -+ #0]* [width digits] [. precision digits]
+   conversion in d i u o x X f F e E g G; "%%" anywhere is a literal; no '*', no length modifier, nothing else after a
+   '%'; width and precision of at most 2 digits each (so the text stays short). Returns the conversion, 0 when the
+   format is not one. */
+char slate_ctl_format_check(const char *f);
+/* snprintf of v with f (checked): d i get llround(v) as long long, u o x X as (unsigned long long)llround(v) (the
+   format given 'll'), the others v. The return of snprintf. */
+int slate_ctl_format(char *out, size_t n, const char *f, double v);
 
 #endif
