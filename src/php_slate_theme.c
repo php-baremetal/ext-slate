@@ -336,7 +336,7 @@ void sl_theme_register(void)
 
     s_default_font = zend_string_init_interned("default", 7, 1);
     memcpy(&theme_handlers, zend_get_std_object_handlers(), sizeof theme_handlers);
-    theme_handlers.offset = XtOffsetOf(sl_theme_t, std);
+    theme_handlers.offset = offsetof(sl_theme_t, std);
     theme_handlers.clone_obj = NULL;
     zend_class_entry ce;
     INIT_NS_CLASS_ENTRY(ce, "Baremetal\\Slate", "Theme", theme_methods);

@@ -1011,7 +1011,7 @@ static zend_function *sl_get_constructor(zend_object *obj)
 zend_object *sl_obj_create(zend_class_entry *ce)
 {
     sl_obj_t *o = zend_object_alloc(sizeof(sl_obj_t), ce);
-    memset(o, 0, XtOffsetOf(sl_obj_t, std));
+    memset(o, 0, offsetof(sl_obj_t, std));
     zend_object_std_init(&o->std, ce);
     object_properties_init(&o->std, ce);
     o->std.handlers = &sl_handlers;
@@ -2147,7 +2147,7 @@ void sl_elements_register(void)
     s_axis_name = zend_string_init_interned("Baremetal\\Slate\\ScrollAxis", sizeof("Baremetal\\Slate\\ScrollAxis") - 1, 1);
 
     memcpy(&sl_handlers, zend_get_std_object_handlers(), sizeof sl_handlers);
-    sl_handlers.offset = XtOffsetOf(sl_obj_t, std);
+    sl_handlers.offset = offsetof(sl_obj_t, std);
     sl_handlers.free_obj = sl_free_obj;
     sl_handlers.clone_obj = NULL;
     sl_handlers.write_property = sl_write_property;

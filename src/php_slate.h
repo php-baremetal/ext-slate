@@ -125,7 +125,7 @@ struct sl_obj {
 
 static inline sl_obj_t *sl_obj(zend_object *o)
 {
-    return (sl_obj_t *)((char *)o - XtOffsetOf(sl_obj_t, std));
+    return (sl_obj_t *)((char *)o - offsetof(sl_obj_t, std));
 }
 
 /* The engine of the running Slate (one at a time) and its generation; engine NULL when no Slate runs. */
@@ -511,7 +511,7 @@ enum { SL_T_BG, SL_T_SURFACE, SL_T_RAISED, SL_T_WELL, SL_T_BORDER, SL_T_BORDER_S
 
 static inline sl_theme_t *sl_theme_of(zend_object *o)
 {
-    return (sl_theme_t *)((char *)o - XtOffsetOf(sl_theme_t, std));
+    return (sl_theme_t *)((char *)o - offsetof(sl_theme_t, std));
 }
 
 /* The enums, then Theme. */

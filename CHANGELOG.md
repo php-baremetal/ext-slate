@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.1
+
+- Fixed: builds with PHP 8.6, which removed `XtOffsetOf()`: the sources use C's `offsetof()` instead ("implicit declaration of function 'XtOffsetOf'" on PHP 8.6).
+- Fixed: docs: the `memory_limit` of the Waveshare ESP32-S3-Touch-LCD-5B measurements is 2816 KB with two frames and
+  4096 KB with one (the esp32 SDK 2.0 keeps 512 KB of headroom out of the pool), and `firmware-reserve` goes up to
+  8192 KB.
+
 ## 1.4.0
 
 - Changed: the default cache budget's cap grows with a large screen: twice the underlay (`w * h * 2` bytes, which

@@ -603,7 +603,7 @@ The cost:
   notice it: a frame that changes 4 % of the screen takes 1.6 ms, of which 0.6 ms waiting.
 - **Twice the area of a small change.** The hidden framebuffer is two frames old, so Slate draws the dirty regions of
   this frame and of the one before.
-- **1200 KB more PSRAM**, taken from `memory_limit` (4608 KB with one frame, 3328 KB with two).
+- **1200 KB more PSRAM**, taken from `memory_limit` (4096 KB with one frame, 2816 KB with two).
 
 With two frames Slate does not race the scan: the frame shows whole at the switch.
 
@@ -612,7 +612,7 @@ With two frames Slate does not race the scan: the frame shows whole at the switc
 Free memory at the steps of the tour, with the board as it is (Wi-Fi buffers in PSRAM, below); internal RAM /
 PSRAM. The pixel clock does not change them (two frames at 24.08 Hz: within 4 KB of the same):
 
-| | Two frames (`memory_limit` 3328 KB) | One frame (`memory_limit` 4608 KB), at 24.08 Hz |
+| | Two frames (`memory_limit` 2816 KB) | One frame (`memory_limit` 4096 KB), at 24.08 Hz |
 | --- | --- | --- |
 | PHP starts, before the panel | 135 KB / 3467 KB | 135 KB / 2187 KB |
 | After `Slate::onboard()` (the panel with its bounce buffer of 2 x 12 KB; Slate with two bands of 10 rows, 2 x 20 KB, its task and state) | 43 KB / 1060 KB | 44 KB / 980 KB |

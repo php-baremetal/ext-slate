@@ -89,7 +89,7 @@ _Static_assert(SLATE_PROP_SCROLL_Y < 32, "the animatable properties fit a 32-bit
 
 static sl_tween_t *tween_of(zend_object *o)
 {
-    return (sl_tween_t *)((char *)o - XtOffsetOf(sl_tween_t, std));
+    return (sl_tween_t *)((char *)o - offsetof(sl_tween_t, std));
 }
 
 /* ---- the shared state (engine task and PHP task) ---- */
@@ -1033,7 +1033,7 @@ static const zend_function_entry tween_methods[] = {
 static zend_object *tween_create(zend_class_entry *ce)
 {
     sl_tween_t *t = zend_object_alloc(sizeof(sl_tween_t), ce);
-    memset(t, 0, XtOffsetOf(sl_tween_t, std));
+    memset(t, 0, offsetof(sl_tween_t, std));
     zend_object_std_init(&t->std, ce);
     object_properties_init(&t->std, ce);
     t->std.handlers = &tween_handlers;
@@ -1107,7 +1107,7 @@ typedef struct {
 
 static sl_transition_t *transition_of(zend_object *o)
 {
-    return (sl_transition_t *)((char *)o - XtOffsetOf(sl_transition_t, std));
+    return (sl_transition_t *)((char *)o - offsetof(sl_transition_t, std));
 }
 
 /* shared (s_lock): the ends the engine reported and that the PHP task has not taken */
@@ -1666,7 +1666,7 @@ static const zend_function_entry transition_methods[] = {
 static zend_object *transition_create(zend_class_entry *ce)
 {
     sl_transition_t *t = zend_object_alloc(sizeof(sl_transition_t), ce);
-    memset(t, 0, XtOffsetOf(sl_transition_t, std));
+    memset(t, 0, offsetof(sl_transition_t, std));
     zend_object_std_init(&t->std, ce);
     object_properties_init(&t->std, ce);
     t->std.handlers = &transition_handlers;
@@ -1681,7 +1681,7 @@ static void transitions_register(void)
     }
 
     memcpy(&transition_handlers, zend_get_std_object_handlers(), sizeof transition_handlers);
-    transition_handlers.offset = XtOffsetOf(sl_transition_t, std);
+    transition_handlers.offset = offsetof(sl_transition_t, std);
     transition_handlers.clone_obj = NULL;
     zend_class_entry ce;
     INIT_NS_CLASS_ENTRY(ce, "Baremetal\\Slate", "Transition", transition_methods);
@@ -1717,7 +1717,7 @@ void sl_anim_register(void)
     }
 
     memcpy(&tween_handlers, zend_get_std_object_handlers(), sizeof tween_handlers);
-    tween_handlers.offset = XtOffsetOf(sl_tween_t, std);
+    tween_handlers.offset = offsetof(sl_tween_t, std);
     tween_handlers.free_obj = tween_free;
     tween_handlers.clone_obj = NULL;
     tween_handlers.get_gc = tween_gc;

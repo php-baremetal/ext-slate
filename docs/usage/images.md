@@ -203,7 +203,7 @@ mounted later, then loads.
   of PSRAM, of which the caches may take up to half: enough for a few photos of 360 x 360 (about 250 KB each), not
   for a full-screen background on a larger panel.
 - To make room, raise `firmware-reserve`: `memory_limit` shrinks by as much (in steps of 256 KB; the reserve is at
-  most 4096 KB and at most a quarter of the free PSRAM). The caches' budget grows with it (half of the largest free
+  most 8192 KB and at most a quarter of the free PSRAM). The caches' budget grows with it (half of the largest free
   block), so in the worst case an image needs about twice its size of extra reserve. Keep only the images of the current
   page and the next in memory (an image is freed when no `Image` shows it and no `Preload` holds it), and convert
   PNG files with phpbm instead of decoding them on the board. For example, an opaque 1024 x 600 background is a

@@ -85,7 +85,7 @@ typedef struct {
 
 static sl_slate_t *slate_of(zend_object *o)
 {
-    return (sl_slate_t *)((char *)o - XtOffsetOf(sl_slate_t, std));
+    return (sl_slate_t *)((char *)o - offsetof(sl_slate_t, std));
 }
 
 static zend_property_info *s_keep_pi, *s_budget_pi;   /* Slate::$keepScenes, Slate::$keptBudget */
@@ -1029,7 +1029,7 @@ static const zend_function_entry slate_methods[] = {
 static zend_object *slate_create(zend_class_entry *ce)
 {
     sl_slate_t *s = zend_object_alloc(sizeof(sl_slate_t), ce);
-    memset(s, 0, XtOffsetOf(sl_slate_t, std));
+    memset(s, 0, offsetof(sl_slate_t, std));
     zend_object_std_init(&s->std, ce);
     object_properties_init(&s->std, ce);
     s->std.handlers = &slate_handlers;
@@ -1137,7 +1137,7 @@ PHP_MINIT_FUNCTION(slate)
 #endif
 
     memcpy(&slate_handlers, zend_get_std_object_handlers(), sizeof slate_handlers);
-    slate_handlers.offset = XtOffsetOf(sl_slate_t, std);
+    slate_handlers.offset = offsetof(sl_slate_t, std);
     slate_handlers.dtor_obj = slate_dtor;
     slate_handlers.free_obj = slate_free;
     slate_handlers.clone_obj = NULL;

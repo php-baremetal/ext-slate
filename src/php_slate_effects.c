@@ -47,12 +47,12 @@ typedef struct {
 
 static sl_grad_t *grad_of(zend_object *o)
 {
-    return (sl_grad_t *)((char *)o - XtOffsetOf(sl_grad_t, std));
+    return (sl_grad_t *)((char *)o - offsetof(sl_grad_t, std));
 }
 
 static sl_shadow_t *shadow_of(zend_object *o)
 {
-    return (sl_shadow_t *)((char *)o - XtOffsetOf(sl_shadow_t, std));
+    return (sl_shadow_t *)((char *)o - offsetof(sl_shadow_t, std));
 }
 
 void sl_not_built(const char *effect)
@@ -156,7 +156,7 @@ static void declare(zend_class_entry *ce, const char *name, zend_type type)
 static zend_object *grad_create(zend_class_entry *ce)
 {
     sl_grad_t *g = zend_object_alloc(sizeof(sl_grad_t), ce);
-    memset(g, 0, XtOffsetOf(sl_grad_t, std));
+    memset(g, 0, offsetof(sl_grad_t, std));
     zend_object_std_init(&g->std, ce);
     object_properties_init(&g->std, ce);
     g->std.handlers = &sl_grad_handlers;
@@ -345,7 +345,7 @@ bool sl_gradient_paint(zend_object *obj, slate_paint_t *out, slate_paint_grad_t 
 static zend_object *shadow_create(zend_class_entry *ce)
 {
     sl_shadow_t *s = zend_object_alloc(sizeof(sl_shadow_t), ce);
-    memset(s, 0, XtOffsetOf(sl_shadow_t, std));
+    memset(s, 0, offsetof(sl_shadow_t, std));
     zend_object_std_init(&s->std, ce);
     object_properties_init(&s->std, ce);
     s->std.handlers = &sl_shadow_handlers;
@@ -441,10 +441,10 @@ void sl_effects_register(void)
     enum_case(sl_align_ce, "Right", "right");
 
     memcpy(&sl_grad_handlers, zend_get_std_object_handlers(), sizeof sl_grad_handlers);
-    sl_grad_handlers.offset = XtOffsetOf(sl_grad_t, std);
+    sl_grad_handlers.offset = offsetof(sl_grad_t, std);
     sl_grad_handlers.clone_obj = NULL;   /* immutable: share it */
     memcpy(&sl_shadow_handlers, zend_get_std_object_handlers(), sizeof sl_shadow_handlers);
-    sl_shadow_handlers.offset = XtOffsetOf(sl_shadow_t, std);
+    sl_shadow_handlers.offset = offsetof(sl_shadow_t, std);
     sl_shadow_handlers.clone_obj = NULL;
 
     zend_class_entry ce;

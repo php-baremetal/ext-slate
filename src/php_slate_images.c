@@ -103,7 +103,7 @@ typedef struct {
 
 static sl_preload_t *preload_of(zend_object *o)
 {
-    return (sl_preload_t *)((char *)o - XtOffsetOf(sl_preload_t, std));
+    return (sl_preload_t *)((char *)o - offsetof(sl_preload_t, std));
 }
 
 static bm_hal_lock_t *lock(void)
@@ -902,7 +902,7 @@ static const zend_function_entry preload_methods[] = {
 static zend_object *preload_create(zend_class_entry *ce)
 {
     sl_preload_t *pl = zend_object_alloc(sizeof(sl_preload_t), ce);
-    memset(pl, 0, XtOffsetOf(sl_preload_t, std));
+    memset(pl, 0, offsetof(sl_preload_t, std));
     zend_object_std_init(&pl->std, ce);
     object_properties_init(&pl->std, ce);
     pl->std.handlers = &preload_handlers;
@@ -977,7 +977,7 @@ void sl_images_register(void)
     sl_images_ce->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE;
 
     memcpy(&preload_handlers, zend_get_std_object_handlers(), sizeof preload_handlers);
-    preload_handlers.offset = XtOffsetOf(sl_preload_t, std);
+    preload_handlers.offset = offsetof(sl_preload_t, std);
     preload_handlers.free_obj = preload_free;
     preload_handlers.clone_obj = NULL;
     INIT_NS_CLASS_ENTRY(ce, "Baremetal\\Slate", "Preload", preload_methods);
